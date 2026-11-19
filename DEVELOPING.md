@@ -98,6 +98,7 @@ without anything taking it.
 | `ActionRow.qml` | One menu row (glyph, label, detail, trailing value/toggle) |
 | `SnapmenuModel.js` | Pure logic: row lists, parsing, geometry, settings, navigation |
 | `BarWidget.qml` | The bar glyph, its state (camera / armed timer / recording), and the popup's lifecycle |
+| `i18n/*.json` | Localized string catalogs for all 50 Omarchy locales (`en.json` + 49 translations, CLDR plurals) |
 | `bin/snapmenu-capture.sh` | Freeze, crop, rects, clipboard, delete, re-compress — one JSON line out |
 | `bin/snapmenu-list.py` | List history as filename-safe JSON records |
 | `native/snapmenu-clipboard` | The Rust clipboard helper |
@@ -210,6 +211,7 @@ the relay is a file watcher. `make deploy` does the copy-and-restart for you.
 ## Test hooks
 
 The helper honours `SNAPMENU_GRIM`, `SNAPMENU_HYPRCTL`, `SNAPMENU_WL_PASTE`,
+`SNAPMENU_TIMEOUT`, `SNAPMENU_CLIPBOARD_MAX_BYTES`, `SNAPMENU_CLIPBOARD_TIMEOUT`,
 `SNAPMENU_MAGICK`, `SNAPMENU_CONVERT`, `SNAPMENU_FFMPEG`, `SNAPMENU_VIPS`,
 `SNAPMENU_GIO`, `SNAPMENU_RM`, `SNAPMENU_DIR`, `SNAPMENU_PNG_LEVEL` and
 `SNAPMENU_STATE_DIR` purely so the tests can point it at stubs; the defaults are

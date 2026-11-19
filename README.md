@@ -11,7 +11,8 @@ Snapmenu uses `grim` for screenshots and hands **Annotate** to Omarchy's Omasnap
 It does not replace Omasnap's own picker, scrolling capture, pins or editor. Snapmenu's
 extra is the quick capture menu, self-timer, previous-area shortcut, local history and
 after-capture card. **A capture does not change the clipboard by default**; press `C` on
-the card or enable automatic copying in Settings.
+the card or enable automatic copying in Settings. Snapmenu follows Omarchy's language and
+regional format settings across all 50 supported locales, including right-to-left layouts.
 
 ## Install
 

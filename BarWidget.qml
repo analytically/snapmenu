@@ -28,6 +28,22 @@ BarWidget {
   property var unsubscribeTimer: null
   property bool recording: false
 
+  Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  readonly property var words: {
+    var _ = strings.strings
+    var _dec = I18n.decimal
+    var _zero = I18n.zeroDigit
+    return {
+      t: function (key, fallback) { return strings.t(key, fallback) },
+      tn: function (key, count, fallback) { return strings.tn(key, count, fallback) },
+      fmt: function (value, decimals) { return I18n.formatNumber(value, decimals) }
+    }
+  }
+
   // What the glyph, its tint and its tooltip should be: the model decides, so
   // the states are unit tested (see barIcon in SnapmenuModel.js).
   readonly property var icon: Model.barIcon({
@@ -35,7 +51,7 @@ BarWidget {
     delay: root.armedDelay,
     countingDown: root.countingDown,
     countdown: root.countdown
-  })
+  }, root.words)
 
   function refreshIconState() {
     if (recordProc.running) return

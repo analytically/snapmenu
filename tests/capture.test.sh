@@ -794,6 +794,42 @@ case_clipboard_prefers_png_and_reports_empty() {
   stub_wl_paste "image/png" "$FIXTURES/empty"
   json=$(run_capture --from-clipboard --dir "$CASE/out")
   assert_eq "reason" "$(jq_str "$json" '.reason')" "clipboard-failed"
+
+  new_case "--from-clipboard enforces a strict byte ceiling and leaves no partial file"
+  head -c 4096 /dev/zero | tr '\0' 'P' >"$FIXTURES/huge.png"
+  stub_wl_paste "image/png" "$FIXTURES/huge.png"
+  json=$(SNAPMENU_CLIPBOARD_MAX_BYTES=1024 run_capture --from-clipboard --dir "$CASE/out")
+  assert_eq "oversized ok is false" "$(jq_str "$json" '.ok')" "false"
+  assert_eq "oversized reason" "$(jq_str "$json" '.reason')" "clipboard-too-large"
+  assert_eq "export dir stays completely clean" "$(ls -A "$CASE/out" | wc -l)" "0"
+
+  new_case "--from-clipboard accepts a payload right at the byte ceiling"
+  head -c 1024 /dev/zero | tr '\0' 'P' >"$FIXTURES/exact.png"
+  stub_wl_paste "image/png" "$FIXTURES/exact.png"
+  json=$(SNAPMENU_CLIPBOARD_MAX_BYTES=1024 run_capture --from-clipboard --dir "$CASE/out")
+  assert_eq "exact ceiling ok" "$(jq_str "$json" '.ok')" "true"
+  assert_eq "exact ceiling bytes written" "$(stat -c '%s' "$(jq_str "$json" '.path')")" "1024"
+  rm -f "$(jq_str "$json" '.path')"
+
+  new_case "--from-clipboard enforces a transfer deadline on a stalled clipboard owner"
+  cat >"$CASE/bin/wl-paste" <<EOF
+#!/usr/bin/env bash
+if [[ \${1:-} == --list-types ]]; then
+  printf 'image/png\n'
+  exit 0
+fi
+printf 'PNG'
+sleep 5
+EOF
+  chmod +x "$CASE/bin/wl-paste"
+  local started elapsed
+  started=$(date +%s)
+  json=$(SNAPMENU_CLIPBOARD_TIMEOUT=1 run_capture --from-clipboard --dir "$CASE/out")
+  elapsed=$(( $(date +%s) - started ))
+  assert_eq "stalled ok is false" "$(jq_str "$json" '.ok')" "false"
+  assert_eq "stalled reason" "$(jq_str "$json" '.reason')" "clipboard-timeout"
+  if ((elapsed < 4)); then pass; else fail "deadline did not cut off stalled wl-paste (${elapsed}s)"; fi
+  assert_eq "stalled import leaves no file behind" "$(ls -A "$CASE/out" | wc -l)" "0"
 }
 
 case_delete_prefers_the_trash() {

@@ -6,7 +6,7 @@
 // (tests/model.test.mjs).
 
 var PLUGIN_ID = "io.github.analytically.snapmenu"
-var VERSION = "0.4.0"
+var VERSION = "0.5.0"
 
 // Every glyph below is verified present in JetBrainsMono Nerd Font, and the
 // ones Omarchy already uses for capture (0xF030, 0xF03D, 0xF0D11, 0xEA74,
@@ -164,26 +164,63 @@ function onTimerStateChanged(fn) {
   }
 }
 
+function fillArgs(template, values) {
+  var text = String(template === undefined || template === null ? "" : template)
+  var list = Array.isArray(values) ? values : []
+  for (var i = 0; i < list.length; i++) {
+    text = text.split("%" + (i + 1)).join(String(list[i]))
+  }
+  return text
+}
+
+// Adapter over Commons.Translations + Commons.I18n. Callers without a live
+// catalog (such as existing unit tests) fall back to the English defaults.
+function resolveWords(words) {
+  var w = words || {}
+  return {
+    t: typeof w.t === "function"
+      ? function (key, fallback) { return w.t(key, fallback) }
+      : function (_key, fallback) { return fallback },
+    tn: typeof w.tn === "function"
+      ? function (key, count, oneFallback, otherFallback) {
+          return w.tn(key, count, Math.abs(Number(count)) === 1 ? oneFallback : otherFallback)
+        }
+      : function (_key, count, oneFallback, otherFallback) {
+          return Math.abs(Number(count)) === 1 ? oneFallback : otherFallback
+        },
+    fmt: typeof w.fmt === "function"
+      ? function (value, decimals) { return w.fmt(value, decimals) }
+      : function (value, decimals) {
+          var n = Number(value)
+          if (!isFinite(n)) return String(value)
+          return decimals === undefined ? String(n) : n.toFixed(decimals)
+        },
+    date: typeof w.date === "function"
+      ? function (ms) { return w.date(ms) }
+      : function (ms) { return new Date(ms).toISOString().slice(0, 10) }
+  }
+}
+
 // How much white is washed over the selection while aiming. It is the only
 // visual the user tunes by eye, so it steps through named levels rather than
 // being a free number: 0.05 was invisible, 0.16 was raised as too much, and the
 // default sits between them.
 var GLAZE_CHOICES = [
-  { value: 0, label: "Off" },
-  { value: 0.06, label: "Subtle" },
-  { value: 0.1, label: "Light" },
-  { value: 0.14, label: "Medium" },
-  { value: 0.2, label: "Strong" }
+  { value: 0, label: "Off", key: "level.off" },
+  { value: 0.06, label: "Subtle", key: "level.subtle" },
+  { value: 0.1, label: "Light", key: "level.light" },
+  { value: 0.14, label: "Medium", key: "level.medium" },
+  { value: 0.2, label: "Strong", key: "level.strong" }
 ]
 
 // How dark the rest of the screen goes while a selection is being made. Off by
 // default: the glaze on the selection and the hairline around it say what is
 // chosen, and the screen behind stays readable.
 var DIM_CHOICES = [
-  { value: 0, label: "Off" },
-  { value: 0.25, label: "Light" },
-  { value: 0.4, label: "Medium" },
-  { value: 0.55, label: "Strong" }
+  { value: 0, label: "Off", key: "level.off" },
+  { value: 0.25, label: "Light", key: "level.light" },
+  { value: 0.4, label: "Medium", key: "level.medium" },
+  { value: 0.55, label: "Strong", key: "level.strong" }
 ]
 
 // What the second stage of a capture spends its CPU on. The values are zlib levels: the
@@ -192,19 +229,19 @@ var DIM_CHOICES = [
 // six times the CPU of 5 for about 5% more — measured on a 2880x1800 shot, see
 // tests/manual/optimize.sh.
 var OPTIMIZE_CHOICES = [
-  { value: 0, label: "Off" },
-  { value: 5, label: "Balanced" },
-  { value: 9, label: "Smallest" }
+  { value: 0, label: "Off", key: "level.off" },
+  { value: 5, label: "Balanced", key: "level.balanced" },
+  { value: 9, label: "Smallest", key: "level.smallest" }
 ]
 
 // How wide the action card is. The preview fills the card's width, so this is the
 // size of the screenshot you are looking at; the rows get the room with it. Widths
 // are logical, the same units the rest of the theme uses.
 var CARD_WIDTHS = [
-  { value: 360, label: "Compact" },
-  { value: 500, label: "Normal" },
-  { value: 620, label: "Wide" },
-  { value: 760, label: "Extra wide" }
+  { value: 360, label: "Compact", key: "level.compact" },
+  { value: 500, label: "Normal", key: "level.normal" },
+  { value: 620, label: "Wide", key: "level.wide" },
+  { value: 760, label: "Extra wide", key: "level.extraWide" }
 ]
 
 function normalizeCardWidth(value) { return normalizeLevel(CARD_WIDTHS, value, 500) }
@@ -221,14 +258,14 @@ function dragCardWidth(edge, pointerX, centreX, bounds) {
   var limit = Number(bounds) > 0 ? Number(bounds) : width
   return Math.max(0, Math.min(limit, width))
 }
-function cardWidthLabel(value) { return levelLabel(CARD_WIDTHS, value, 500) }
+function cardWidthLabel(value, words) { return levelLabel(CARD_WIDTHS, value, 500, words) }
 function nextCardWidth(value) { return nextLevel(CARD_WIDTHS, value, 500) }
 
 // Where a deleted screenshot goes. Trash by default: deleting a shot is a
 // keystroke away and the file manager can still get it back.
 var DELETE_MODES = [
-  { value: "trash", label: "Trash" },
-  { value: "permanently", label: "Permanently" }
+  { value: "trash", label: "Trash", key: "level.trash" },
+  { value: "permanently", label: "Permanently", key: "level.permanently" }
 ]
 
 // Both are "pick one of a few named steps", so they share one implementation.
@@ -242,12 +279,15 @@ function normalizeLevel(choices, value, fallback) {
   return best.value
 }
 
-function levelLabel(choices, value, fallback) {
+function levelLabel(choices, value, fallback, words) {
+  var w = resolveWords(words)
   var snapped = normalizeLevel(choices, value, fallback)
   for (var i = 0; i < choices.length; i++) {
-    if (choices[i].value === snapped) return choices[i].label
+    if (choices[i].value === snapped) {
+      return choices[i].key ? w.t(choices[i].key, choices[i].label) : choices[i].label
+    }
   }
-  return choices[0].label
+  return choices[0].key ? w.t(choices[0].key, choices[0].label) : choices[0].label
 }
 
 function nextLevel(choices, value, fallback) {
@@ -282,28 +322,36 @@ function dirname(path) {
   return slash > 0 ? text.slice(0, slash) : "/"
 }
 
-function formatBytes(bytes) {
+function formatBytes(bytes, words) {
   var value = Number(bytes)
   if (!isFinite(value) || value < 0) return ""
-  if (value < 1024) return Math.round(value) + " B"
-  if (value < 1024 * 1024) return Math.round(value / 1024) + " KB"
-  if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + " MB"
-  return (value / (1024 * 1024 * 1024)).toFixed(1) + " GB"
+  var w = resolveWords(words)
+  if (value < 1024) return w.fmt(Math.round(value)) + " B"
+  if (value < 1024 * 1024) return w.fmt(Math.round(value / 1024)) + " KB"
+  if (value < 1024 * 1024 * 1024) return w.fmt(value / (1024 * 1024), 1) + " MB"
+  return w.fmt(value / (1024 * 1024 * 1024), 1) + " GB"
 }
 
-function formatAge(ageMs, nowMs) {
+function formatAge(ageMs, nowMs, words) {
   var value = Number(ageMs)
   if (!isFinite(value) || value < 0) return ""
+  var w = resolveWords(words)
   var now = isFinite(Number(nowMs)) ? Number(nowMs) : value
   var seconds = Math.floor((now - value) / 1000)
-  if (seconds < 45) return "just now"
+  if (seconds < 45) return w.t("age.justNow", "just now")
   var minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return minutes + " min ago"
+  if (minutes < 60) {
+    return fillArgs(w.tn("age.minutesAgo", minutes, "%1 min ago", "%1 min ago"), [w.fmt(minutes)])
+  }
   var hours = Math.floor(minutes / 60)
-  if (hours < 24) return hours + (hours === 1 ? " hour ago" : " hours ago")
+  if (hours < 24) {
+    return fillArgs(w.tn("age.hoursAgo", hours, "%1 hour ago", "%1 hours ago"), [w.fmt(hours)])
+  }
   var days = Math.floor(hours / 24)
-  if (days < 14) return days + (days === 1 ? " day ago" : " days ago")
-  return new Date(value).toISOString().slice(0, 10)
+  if (days < 14) {
+    return fillArgs(w.tn("age.daysAgo", days, "%1 day ago", "%1 days ago"), [w.fmt(days)])
+  }
+  return w.date(value)
 }
 
 // Modern display shapes, longest side first, with the devices that made them
@@ -311,8 +359,8 @@ function formatAge(ageMs, nowMs) {
 // naming it "5:4" tells nobody anything. The comparison is on the shape, so a
 // portrait selection matches the same entry as its landscape twin.
 var RATIOS = [
-  { ratio: 32 / 9, label: "32:9", name: "super ultrawide" },
-  { ratio: 21 / 9, label: "21:9", name: "ultrawide" },
+  { ratio: 32 / 9, label: "32:9", name: "super ultrawide", key: "ratio.superUltrawide" },
+  { ratio: 21 / 9, label: "21:9", name: "ultrawide", key: "ratio.ultrawide" },
   { ratio: 20 / 9, label: "20:9", name: "Android" },
   { ratio: 19.5 / 9, label: "19.5:9", name: "iPhone" },
   { ratio: 2, label: "2:1", name: "18:9" },
@@ -345,43 +393,47 @@ function ratioLabel(width, height) {
   return best ? best.entry.label : ""
 }
 
-function ratioName(width, height) {
+function ratioName(width, height, words) {
   var shape = ratioLabel(width, height)
   if (!shape) return ""
+  var w = resolveWords(words)
   for (var i = 0; i < RATIOS.length; i++) {
-    if (RATIOS[i].label === shape) return RATIOS[i].name
+    if (RATIOS[i].label === shape) {
+      return RATIOS[i].key ? w.t(RATIOS[i].key, RATIOS[i].name) : RATIOS[i].name
+    }
   }
   return ""
 }
 
 // "1440 × 900 · 16:10": what the size label and the card's caption both say, so the
 // two cannot drift apart.
-function dimensionLabel(width, height) {
-  var dimensions = formatDimensions(width, height)
+function dimensionLabel(width, height, words) {
+  var dimensions = formatDimensions(width, height, words)
   var ratio = ratioLabel(width, height)
-  var name = ratioName(width, height)
+  var name = ratioName(width, height, words)
   if (!dimensions) return ratio
   if (!ratio) return dimensions
   return dimensions + " · " + ratio + (name ? " (" + name + ")" : "")
 }
 
-function formatDimensions(width, height) {
+function formatDimensions(width, height, words) {
   var w = Number(width)
   var h = Number(height)
   if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return ""
-  return w + " × " + h
+  var tr = resolveWords(words)
+  return tr.fmt(w) + " × " + tr.fmt(h)
 }
 
-function shotDetail(shot, nowMs) {
+function shotDetail(shot, nowMs, words) {
   var parts = []
   // When it was taken leads the line: that is what a history list is read for.
   // Size follows, and dimensions only when they are known (a listed file carries
   // no image size, the card's own shot does).
-  var age = formatAge(shot ? shot.mtime : 0, nowMs)
+  var age = formatAge(shot ? shot.mtime : 0, nowMs, words)
   if (age) parts.push(age)
-  var size = formatBytes(shot ? shot.size : 0)
+  var size = formatBytes(shot ? shot.size : 0, words)
   if (size) parts.push(size)
-  var dimensions = formatDimensions(shot ? shot.width : 0, shot ? shot.height : 0)
+  var dimensions = formatDimensions(shot ? shot.width : 0, shot ? shot.height : 0, words)
   if (dimensions) parts.push(dimensions)
   return parts.join(" · ")
 }
@@ -522,23 +574,26 @@ function parseRects(text) {
   return { ok: false, rects: [], monitor: null }
 }
 
-function reasonMessage(reason) {
+function reasonMessage(reason, words) {
   var value = String(reason || "")
-  if (value === "cancelled") return "Capture cancelled"
-  if (value === "no-previous") return "No previous area yet — capture an area first"
-  if (value === "no-image") return "No image in the clipboard"
-  if (value === "clipboard-failed") return "Could not read the clipboard image"
-  if (value === "grim-failed") return "Capture failed (grim)"
-  if (value === "grim-missing") return "grim is not installed"
-  if (value === "helper-failed") return "The capture helper failed to run"
-  if (value === "freeze-failed") return "Could not freeze the screen"
-  if (value === "no-monitor") return "No focused monitor"
-  if (value === "no-request") return "Nothing to capture"
-  if (value === "delete-failed") return "Could not delete the screenshot"
-  if (value === "write-failed") return "Could not write the screenshot"
-  if (value === "picker-missing") return "omarchy-capture-region is not installed"
-  if (value === "no-output") return "The capture helper returned nothing"
-  return "Capture failed: " + value
+  var w = resolveWords(words)
+  if (value === "cancelled") return w.t("error.cancelled", "Capture cancelled")
+  if (value === "no-previous") return w.t("error.noPrevious", "No previous area yet — capture an area first")
+  if (value === "no-image") return w.t("error.noImage", "No image in the clipboard")
+  if (value === "clipboard-failed") return w.t("error.clipboardFailed", "Could not read the clipboard image")
+  if (value === "clipboard-too-large") return w.t("error.clipboardTooLarge", "Clipboard image is too large (max 50 MB)")
+  if (value === "clipboard-timeout") return w.t("error.clipboardTimeout", "Clipboard image transfer timed out")
+  if (value === "grim-failed") return w.t("error.grimFailed", "Capture failed (grim)")
+  if (value === "grim-missing") return w.t("error.grimMissing", "grim is not installed")
+  if (value === "helper-failed") return w.t("error.helperFailed", "The capture helper failed to run")
+  if (value === "freeze-failed") return w.t("error.freezeFailed", "Could not freeze the screen")
+  if (value === "no-monitor") return w.t("error.noMonitor", "No focused monitor")
+  if (value === "no-request") return w.t("error.noRequest", "Nothing to capture")
+  if (value === "delete-failed") return w.t("error.deleteFailed", "Could not delete the screenshot")
+  if (value === "write-failed") return w.t("error.writeFailed", "Could not write the screenshot")
+  if (value === "picker-missing") return w.t("error.pickerMissing", "omarchy-capture-region is not installed")
+  if (value === "no-output") return w.t("error.noOutput", "The capture helper returned nothing")
+  return fillArgs(w.t("error.generic", "Capture failed: %1"), [value])
 }
 
 // ~/.config/user-dirs.dirs is a shell file, so read XDG_PICTURES_DIR out of it
@@ -571,10 +626,10 @@ function normalizeDelay(value) {
 
 // Snaps to the nearest level, so a hand-edited shell.json still works.
 function normalizeGlaze(value) { return normalizeLevel(GLAZE_CHOICES, value, 0.1) }
-function glazeLabel(value) { return levelLabel(GLAZE_CHOICES, value, 0.1) }
+function glazeLabel(value, words) { return levelLabel(GLAZE_CHOICES, value, 0.1, words) }
 function nextGlaze(value) { return nextLevel(GLAZE_CHOICES, value, 0.1) }
 function normalizeOptimize(value) { return normalizeLevel(OPTIMIZE_CHOICES, value, 5) }
-function optimizeLabel(value) { return levelLabel(OPTIMIZE_CHOICES, value, 5) }
+function optimizeLabel(value, words) { return levelLabel(OPTIMIZE_CHOICES, value, 5, words) }
 function nextOptimize(value) { return nextLevel(OPTIMIZE_CHOICES, value, 5) }
 
 function normalizeDeleteMode(value) {
@@ -587,12 +642,13 @@ function normalizeDeleteMode(value) {
   return "trash"
 }
 
-function deleteModeLabel(value) {
+function deleteModeLabel(value, words) {
+  var w = resolveWords(words)
   var mode = normalizeDeleteMode(value)
   for (var i = 0; i < DELETE_MODES.length; i++) {
-    if (DELETE_MODES[i].value === mode) return DELETE_MODES[i].label
+    if (DELETE_MODES[i].value === mode) return w.t(DELETE_MODES[i].key, DELETE_MODES[i].label)
   }
-  return DELETE_MODES[0].label
+  return w.t(DELETE_MODES[0].key, DELETE_MODES[0].label)
 }
 
 function nextDeleteMode(value) {
@@ -604,7 +660,7 @@ function nextDeleteMode(value) {
 }
 
 function normalizeDim(value) { return normalizeLevel(DIM_CHOICES, value, 0) }
-function dimLabel(value) { return levelLabel(DIM_CHOICES, value, 0) }
+function dimLabel(value, words) { return levelLabel(DIM_CHOICES, value, 0, words) }
 function nextDim(value) { return nextLevel(DIM_CHOICES, value, 0) }
 
 function normalizeSettings(raw) {
@@ -783,11 +839,12 @@ function dragModeFor(shift, ctrl) {
 }
 
 // What the picker's legend calls the active constraint (empty for a free drag).
-function dragConstraintLabel(mode) {
+function dragConstraintLabel(mode, words) {
   var value = String(mode || "")
-  if (value === "width") return "width only"
-  if (value === "height") return "height only"
-  if (value === "ratio") return "aspect locked"
+  var w = resolveWords(words)
+  if (value === "width") return w.t("picker.constraintWidth", "width only")
+  if (value === "height") return w.t("picker.constraintHeight", "height only")
+  if (value === "ratio") return w.t("picker.constraintRatio", "aspect locked")
   return ""
 }
 
@@ -880,25 +937,30 @@ function nextRect(rects, current, delta) {
 // What the bar glyph should be right now: the icon itself says whether a
 // self-timer is armed or a recording is running, so the state is visible
 // without opening anything. Tone is semantic; the widget maps it to colours.
-function barIcon(state) {
+function barIcon(state, words) {
   var s = state || {}
+  var w = resolveWords(words)
 
   if (s.recording === true) {
     return {
       glyph: ICON.recordDot,
       tone: "recording",
       label: "",
-      tooltip: "Snapmenu — recording · click to stop"
+      tooltip: w.t("bar.recordingTooltip", "Snapmenu — recording · click to stop")
     }
   }
 
   if (s.countingDown === true) {
     var remaining = Math.max(0, Math.round(Number(s.countdown) || 0))
+    var fmtRem = w.fmt(remaining)
     return {
       glyph: ICON.cameraTimer,
       tone: "countdown",
-      label: remaining > 0 ? remaining + "s" : "",
-      tooltip: "Snapmenu — capturing in " + remaining + " s · click to cancel"
+      label: remaining > 0 ? fillArgs(w.t("bar.countdownBadge", "%1s"), [fmtRem]) : "",
+      tooltip: fillArgs(
+        w.t("bar.countdownTooltip", "Snapmenu — capturing in %1 s · click to cancel"),
+        [fmtRem]
+      )
     }
   }
 
@@ -908,11 +970,19 @@ function barIcon(state) {
       glyph: ICON.cameraTimer,
       tone: "armed",
       label: "",
-      tooltip: "Snapmenu — self-timer " + delayLabel(delay) + " (next shot) · click for the menu"
+      tooltip: fillArgs(
+        w.t("bar.armedTooltip", "Snapmenu — self-timer %1 (next shot) · click for the menu"),
+        [delayLabel(delay, words)]
+      )
     }
   }
 
-  return { glyph: ICON.camera, tone: "idle", label: "", tooltip: "Snapmenu — screenshot menu" }
+  return {
+    glyph: ICON.camera,
+    tone: "idle",
+    label: "",
+    tooltip: w.t("bar.idleTooltip", "Snapmenu — screenshot menu")
+  }
 }
 
 // What clicking the bar button does, kept next to barIcon() so the tooltip's
@@ -970,10 +1040,11 @@ function toggleGlyph(on) {
   return on === true ? ICON.toggleOn : ICON.toggleOff
 }
 
-function rectLabel(rect) {
+function rectLabel(rect, words) {
   if (!rect) return ""
+  var w = resolveWords(words)
   var name = String(rect.label || "")
-  var size = Math.round(Number(rect.width || 0)) + " × " + Math.round(Number(rect.height || 0))
+  var size = w.fmt(Math.round(Number(rect.width || 0))) + " × " + w.fmt(Math.round(Number(rect.height || 0)))
   return name ? (name + "  ·  " + size) : size
 }
 
@@ -1040,18 +1111,22 @@ function selectionOrDefault(state) {
 }
 
 // What the picker tells the user each gesture does, per mode.
-function legendText(mode) {
+function legendText(mode, words) {
   var m = String(mode || "")
-  if (m === "window") return "Click a window · Tab cycles"
-  if (m === "smart") return "Drag a region · Tab cycles windows · click for the screen"
-  return "Drag a region · click for the screen"
+  var w = resolveWords(words)
+  if (m === "window") return w.t("picker.legendWindow", "Click a window · Tab cycles")
+  if (m === "smart") return w.t("picker.legendSmart", "Drag a region · Tab cycles windows · click for the screen")
+  return w.t("picker.legendRegion", "Drag a region · click for the screen")
 }
 
 // --------------------------------------------------------------- row lists
 
-function delayLabel(seconds) {
+function delayLabel(seconds, words) {
   var value = normalizeDelay(seconds)
-  return value > 0 ? value + " s" : "Off"
+  var w = resolveWords(words)
+  return value > 0
+    ? fillArgs(w.t("countdown.seconds", "%1 s"), [w.fmt(value)])
+    : w.t("level.off", "Off")
 }
 
 function nextDelay(seconds) {
@@ -1062,20 +1137,64 @@ function nextDelay(seconds) {
   return DELAY_CHOICES[0]
 }
 
-function shotCountLabel(count) {
+function shotCountLabel(count, words) {
   var value = Number(count)
   // Negative means "not counted here": the dropdown does not read the export
   // folder, so it says something neutral rather than claiming zero.
   if (!isFinite(value) || value < 0) return ""
-  if (value === 0) return "No shots recorded yet"
-  return value + (value === 1 ? " recent shot" : " recent shots")
+  var w = resolveWords(words)
+  if (value === 0) return w.t("menu.noShotsYet", "No shots recorded yet")
+  var rounded = Math.round(value)
+  return fillArgs(
+    w.tn("menu.recentShots", rounded, "%1 recent shot", "%1 recent shots"),
+    [w.fmt(rounded)]
+  )
 }
 
-// How a deleted shot left the disk, for the confirmation message.
+// How a deleted shot left the disk, for unit tests and English fallback.
 function deleteVerb(mode) {
   if (String(mode || "") === "trash") return "Moved to trash"
   if (String(mode || "") === "missing") return "Already gone"
   return "Deleted"
+}
+
+// Whole-sentence deletion notification with %1 filled in, so other languages
+// can reorder the filename instead of gluing a verb to a noun.
+function deleteMessage(result, name, words) {
+  var w = resolveWords(words)
+  var r = result || {}
+  var fileName = String(name || "")
+  if (!r.ok) {
+    if (!r.reason || r.reason === "delete-failed") {
+      return fillArgs(w.t("toast.deleteFailedFile", "Could not delete %1"), [fileName])
+    }
+    return reasonMessage(r.reason, words) + " " + fileName
+  }
+  var mode = String(r.mode || "")
+  if (mode === "trash") return fillArgs(w.t("toast.deletedTrash", "Moved to trash %1"), [fileName])
+  if (mode === "missing") return fillArgs(w.t("toast.deletedMissing", "Already gone %1"), [fileName])
+  return fillArgs(w.t("toast.deletedPermanent", "Deleted %1"), [fileName])
+}
+
+function stageTitle(stage, words) {
+  var w = resolveWords(words)
+  var s = String(stage || "menu")
+  if (s === "history") return w.t("stage.history", "Capture History")
+  if (s === "result") return w.t("stage.result", "Screenshot")
+  if (s === "settings") return w.t("stage.settings", "Settings")
+  if (s === "about") return w.t("stage.about", "About Snapmenu")
+  return w.t("stage.menu", "Snapmenu")
+}
+
+function footerHint(stage, countingDown, words) {
+  var w = resolveWords(words)
+  if (countingDown === true) return w.t("hint.countdown", "Click pill to cancel")
+  var s = String(stage || "menu")
+  if (s === "history") return w.t("hint.history", "Enter open · ←→ browse · C copy · Esc back")
+  if (s === "result") return w.t("hint.result", "C copy · ←→ history · Esc close")
+  if (s === "settings") return w.t("hint.settings", "Enter toggle · Esc back")
+  if (s === "about") return w.t("hint.about", "Esc back")
+  return w.t("hint.menu", "Enter run · D timer · Esc close")
 }
 
 // The capture menu, mapped onto what Omarchy can actually do. Rows are
@@ -1089,8 +1208,9 @@ var CLIPBOARD_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp",
 // The types arrive one per line, and the image is rarely the first one: a shell paste
 // carries text/plain alongside it.
 function clipboardHasImage(types) {
-  var lines = String(types || "").split("\n")
-  for (var i = 0; i < lines.length; i++) {
+  var lines = String(types || "").slice(0, 16384).split("\n")
+  var limit = Math.min(lines.length, 256)
+  for (var i = 0; i < limit; i++) {
     var type = lines[i].replace(/^\s+|\s+$/g, "")
     if (type !== "" && CLIPBOARD_IMAGE_TYPES.indexOf(type) >= 0) return true
   }
@@ -1111,8 +1231,9 @@ function imageMimeForPath(path) {
   return "image/png"
 }
 
-function menuRows(state) {
+function menuRows(state, words) {
   var s = state || {}
+  var w = resolveWords(words)
   var previous = s.hasPrevious === true
   var clipboardImage = s.hasClipboardImage === true
   var recording = s.recording === true
@@ -1122,53 +1243,65 @@ function menuRows(state) {
   // executes them, so both surfaces cannot drift.
   var rows = [
     { kind: "action", id: "region-or-window", icon: ICON.regionOrWindow,
-      label: "Capture Region or Window",
-      detail: "Drag, or click a window or the screen",
+      label: w.t("menu.regionOrWindow", "Capture Region or Window"),
+      detail: w.t("menu.regionOrWindowDetail", "Drag, or click a window or the screen"),
       action: "capture", mode: "smart", payload: { action: "capture", mode: "smart" } },
-    { kind: "action", id: "area", icon: ICON.area, label: "Capture Area",
+    { kind: "action", id: "area", icon: ICON.area,
+      label: w.t("menu.area", "Capture Area"),
       action: "capture", mode: "region", payload: { action: "capture", mode: "region" } },
     // Only offered once there is a region to repeat, the same way Stop Recording
     // only appears while something is recording. A row that cannot be used is not
     // a row that needs a sentence: it is not a row.
     previous
-      ? { kind: "action", id: "previous", icon: ICON.previous, label: "Capture Previous Area",
+      ? { kind: "action", id: "previous", icon: ICON.previous,
+        label: w.t("menu.previous", "Capture Previous Area"),
         action: "capture", mode: "previous",
         payload: { action: "capture", mode: "previous" } }
       : null,
-    { kind: "action", id: "fullscreen", icon: ICON.fullscreen, label: "Capture Fullscreen",
-      detail: "The monitor under the pointer",
+    { kind: "action", id: "fullscreen", icon: ICON.fullscreen,
+      label: w.t("menu.fullscreen", "Capture Fullscreen"),
+      detail: w.t("menu.fullscreenDetail", "The monitor under the pointer"),
       action: "capture", mode: "fullscreen",
       payload: { action: "capture", mode: "fullscreen" } },
-    { kind: "action", id: "window", icon: ICON.window, label: "Capture Window",
+    { kind: "action", id: "window", icon: ICON.window,
+      label: w.t("menu.window", "Capture Window"),
       action: "capture", mode: "window", payload: { action: "capture", mode: "window" } },
     recording
-      ? { kind: "action", id: "record-stop", icon: ICON.record, label: "Stop Recording",
+      ? { kind: "action", id: "record-stop", icon: ICON.record,
+        label: w.t("menu.stopRecord", "Stop Recording"),
         action: "stop-record", urgent: true, payload: { action: "stop-record" } }
-      : { kind: "action", id: "record", icon: ICON.record, label: "Record Screen",
+      : { kind: "action", id: "record", icon: ICON.record,
+        label: w.t("menu.record", "Record Screen"),
         action: "record", payload: { action: "record" } },
-    { kind: "value", id: "timer", icon: ICON.timer, label: "Self-Timer",
-      value: delayLabel(delay),
+    { kind: "value", id: "timer", icon: ICON.timer,
+      label: w.t("menu.timer", "Self-Timer"),
+      value: delayLabel(delay, words),
       action: "cycle-delay", payload: { action: "set-delay", value: nextDelay(delay) } },
     { kind: "separator", id: "sep-line-open" },
-    { kind: "action", id: "open", icon: ICON.open, label: "Open…",
-      detail: "Annotate an image already on disk",
+    { kind: "action", id: "open", icon: ICON.open,
+      label: w.t("menu.open", "Open…"),
+      detail: w.t("menu.openDetail", "Annotate an image already on disk"),
       action: "open", payload: { action: "open" } },
     clipboardImage
-      ? { kind: "action", id: "from-clipboard", icon: ICON.clipboard, label: "Open from Clipboard",
+      ? { kind: "action", id: "from-clipboard", icon: ICON.clipboard,
+        label: w.t("menu.fromClipboard", "Open from Clipboard"),
         action: "from-clipboard", payload: { action: "from-clipboard" } }
       : null,
-    { kind: "action", id: "history", icon: ICON.history, label: "Capture History…",
-      detail: shotCountLabel(s.shotCount), action: "history",
+    { kind: "action", id: "history", icon: ICON.history,
+      label: w.t("menu.history", "Capture History…"),
+      detail: shotCountLabel(s.shotCount, words), action: "history",
       payload: { stage: "history" } },
     { kind: "separator", id: "sep-line-settings" },
-    { kind: "action", id: "settings", icon: ICON.settings, label: "Settings…",
+    { kind: "action", id: "settings", icon: ICON.settings,
+      label: w.t("menu.settings", "Settings…"),
       action: "settings", payload: { stage: "settings" } }
   ]
   return rows.filter(function (row) { return row !== null })
 }
 
-function historyRows(shots, nowMs) {
+function historyRows(shots, nowMs, words) {
   var list = Array.isArray(shots) ? shots : []
+  var w = resolveWords(words)
   var rows = []
   for (var i = 0; i < list.length; i++) {
     var shot = list[i]
@@ -1177,16 +1310,19 @@ function historyRows(shots, nowMs) {
       id: String(shot.path),
       icon: ICON.image,
       label: String(shot.name || basename(shot.path)),
-      detail: shotDetail(shot, nowMs),
+      detail: shotDetail(shot, nowMs, words),
       path: String(shot.path),
       action: "open-shot"
     })
   }
   rows.push({ kind: "separator", id: "sep-line-back" })
-  rows.push({ kind: "action", id: "back", icon: ICON.back, label: "Back to Menu",
-    detail: "Esc", action: "menu" })
-  rows.push({ kind: "action", id: "reveal-dir", icon: ICON.reveal, label: "Open Export Folder",
-    detail: "Show the folder in Files", action: "reveal-dir" })
+  rows.push({ kind: "action", id: "back", icon: ICON.back,
+    label: w.t("result.back", "Back to Menu"),
+    detail: "Esc", action: "back" })
+  rows.push({ kind: "action", id: "reveal-dir", icon: ICON.reveal,
+    label: w.t("history.openExportDir", "Open Export Folder"),
+    detail: w.t("history.openExportDirDetail", "Show the folder in Files"),
+    action: "reveal-dir" })
   return rows
 }
 
@@ -1207,17 +1343,19 @@ function stepShotRow(rows, from, direction) {
 // How long ago the shot on the card was taken, for a card that is showing one
 // from the history rather than one that was just captured. Empty when the shot is
 // not in the list (a temp file, or a capture that has not been listed yet).
-function shotAge(shots, path, nowMs) {
+function shotAge(shots, path, nowMs, words) {
   var list = Array.isArray(shots) ? shots : []
   var wanted = String(path || "")
   if (!wanted) return ""
   for (var i = 0; i < list.length; i++) {
     if (String(list[i].path || "") === wanted) {
-      var age = formatAge(list[i].mtime, nowMs)
+      var mtime = Number(list[i].mtime)
+      if (!isFinite(mtime) || mtime < 0) return ""
+      var now = isFinite(Number(nowMs)) ? Number(nowMs) : mtime
       // The shot on the card was usually taken seconds ago, and "just now" over
-      // the picture is noise. The history list keeps it: there it is the answer to
-      // when something was taken.
-      return age === "just now" ? "" : age
+      // the picture is noise regardless of display language.
+      if (Math.floor((now - mtime) / 1000) < 45) return ""
+      return formatAge(mtime, nowMs, words)
     }
   }
   return ""
@@ -1234,33 +1372,42 @@ function copyRemovesTemp(path, pendingTempShot, saveToDisk) {
 // The clipboard backend is passed in because the row has to say what a copy will
 // actually put there. Without the native helper only the image is copied, and a
 // silent downgrade is how "copy and paste does not work" gets reported.
-function copyDetail(clipboardBackend) {
+function copyDetail(clipboardBackend, words) {
+  var w = resolveWords(words)
   return String(clipboardBackend || "") === "native"
-    ? "Image and path on the clipboard"
-    : "Image only — run make native for the path"
+    ? w.t("result.copyNativeDetail", "Image and path on the clipboard")
+    : w.t("result.copyFallbackDetail", "Image only — run make native for the path")
 }
 
-function resultRows(file, clipboardBackend) {
+function resultRows(file, clipboardBackend, words) {
+  var w = resolveWords(words)
   var name = basename(file)
   return [
-    { kind: "action", id: "copy", icon: ICON.copy, label: "Copy",
-      detail: copyDetail(clipboardBackend), action: "copy" },
-    { kind: "action", id: "annotate", icon: ICON.annotate, label: "Annotate",
-      detail: "Open the shot in Omasnap", action: "annotate" },
-    { kind: "action", id: "share", icon: ICON.share, label: "Share…",
-      detail: "Send with LocalSend", action: "share" },
-    { kind: "action", id: "reveal", icon: ICON.reveal, label: "Reveal in Files",
+    { kind: "action", id: "copy", icon: ICON.copy,
+      label: w.t("result.copy", "Copy"),
+      detail: copyDetail(clipboardBackend, words), action: "copy" },
+    { kind: "action", id: "annotate", icon: ICON.annotate,
+      label: w.t("result.annotate", "Annotate"),
+      detail: w.t("result.annotateDetail", "Open the shot in Omasnap"), action: "annotate" },
+    { kind: "action", id: "share", icon: ICON.share,
+      label: w.t("result.share", "Share…"),
+      detail: w.t("result.shareDetail", "Send with LocalSend"), action: "share" },
+    { kind: "action", id: "reveal", icon: ICON.reveal,
+      label: w.t("result.reveal", "Reveal in Files"),
       detail: dirname(file), action: "reveal" },
-    { kind: "action", id: "delete", icon: ICON.remove, label: "Delete",
+    { kind: "action", id: "delete", icon: ICON.remove,
+      label: w.t("result.delete", "Delete"),
       detail: name, action: "delete", urgent: true },
     { kind: "separator", id: "sep-line-result" },
-    { kind: "action", id: "back", icon: ICON.back, label: "Back to Menu",
-      detail: "Keep the file", action: "menu" }
+    { kind: "action", id: "back", icon: ICON.back,
+      label: w.t("result.back", "Back to Menu"),
+      detail: w.t("result.keepFileDetail", "Keep the file"), action: "menu" }
   ]
 }
 
-function settingsRows(settings, dirs) {
+function settingsRows(settings, dirs, words) {
   var s = normalizeSettings(settings)
+  var w = resolveWords(words)
   // Where the files actually go: the setting when it is set, otherwise whatever
   // the Omarchy default resolves to on this machine.
   var where = dirs || {}
@@ -1269,83 +1416,124 @@ function settingsRows(settings, dirs) {
   var rows = [
     // Grouped rather than one long list: what shapes the shot, what happens to it
     // afterwards, and where it goes. Headings are labels, not rows to press.
-    { kind: "heading", id: "h-capture", label: "Capture" },
-    { kind: "toggle", id: "showCursor", icon: ICON.cursor, label: "Show cursor",
-      detail: "Draw the pointer into the screenshot", value: s.showCursor,
-      action: "toggle-setting", key: "showCursor" },
-    { kind: "value", id: "glaze", icon: ICON.glaze, label: "Selection glaze",
-      detail: "Lift on the area being captured", value: glazeLabel(s.glaze),
-      action: "cycle-glaze" },
-    { kind: "value", id: "dim", icon: ICON.glaze, label: "Selection dim",
-      detail: "Darken the rest of the screen while aiming", value: dimLabel(s.dim),
-      action: "cycle-dim" },
-    { kind: "heading", id: "h-after", label: "After a capture" },
-    { kind: "toggle", id: "copyToClipboard", icon: ICON.copy, label: "Copy file to clipboard",
-      detail: "Every shot goes on the clipboard", value: s.copyToClipboard,
-      action: "toggle-setting", key: "copyToClipboard" },
-    { kind: "toggle", id: "saveToDisk", icon: ICON.download, label: "Save",
-      detail: "Off leaves a temp file behind", value: s.saveToDisk,
-      action: "toggle-setting", key: "saveToDisk" },
-    { kind: "toggle", id: "showResult", icon: ICON.eye, label: "Show action card",
-      detail: "Open the quick access card after a capture", value: s.showResult,
-      action: "toggle-setting", key: "showResult" },
-    { kind: "toggle", id: "openAnnotate", icon: ICON.annotate, label: "Open annotate tool",
-      detail: "Hand the shot straight to Omasnap", value: s.openAnnotate,
-      action: "toggle-setting", key: "openAnnotate" },
-    { kind: "heading", id: "h-files", label: "Files" },
-    { kind: "action", id: "exportDir", icon: ICON.open, label: "Export folder",
-      detail: effective, value: s.exportDir ? "custom" : "default",
+    { kind: "heading", id: "h-capture", label: w.t("settings.groupCapture", "Capture") },
+    { kind: "toggle", id: "showCursor", icon: ICON.cursor,
+      label: w.t("settings.showCursor", "Show cursor"),
+      detail: w.t("settings.showCursorDetail", "Draw the pointer into the screenshot"),
+      value: s.showCursor, action: "toggle-setting", key: "showCursor" },
+    { kind: "value", id: "glaze", icon: ICON.glaze,
+      label: w.t("settings.glaze", "Selection glaze"),
+      detail: w.t("settings.glazeDetail", "Lift on the area being captured"),
+      value: glazeLabel(s.glaze, words), action: "cycle-glaze" },
+    { kind: "value", id: "dim", icon: ICON.glaze,
+      label: w.t("settings.dim", "Selection dim"),
+      detail: w.t("settings.dimDetail", "Darken the rest of the screen while aiming"),
+      value: dimLabel(s.dim, words), action: "cycle-dim" },
+    { kind: "heading", id: "h-after", label: w.t("settings.groupAfter", "After a capture") },
+    { kind: "toggle", id: "copyToClipboard", icon: ICON.copy,
+      label: w.t("settings.copyToClipboard", "Copy file to clipboard"),
+      detail: w.t("settings.copyToClipboardDetail", "Every shot goes on the clipboard"),
+      value: s.copyToClipboard, action: "toggle-setting", key: "copyToClipboard" },
+    { kind: "toggle", id: "saveToDisk", icon: ICON.download,
+      label: w.t("settings.saveToDisk", "Save"),
+      detail: w.t("settings.saveToDiskDetail", "Off leaves a temp file behind"),
+      value: s.saveToDisk, action: "toggle-setting", key: "saveToDisk" },
+    { kind: "toggle", id: "showResult", icon: ICON.eye,
+      label: w.t("settings.showResult", "Show action card"),
+      detail: w.t("settings.showResultDetail", "Open the quick access card after a capture"),
+      value: s.showResult, action: "toggle-setting", key: "showResult" },
+    { kind: "toggle", id: "openAnnotate", icon: ICON.annotate,
+      label: w.t("settings.openAnnotate", "Open annotate tool"),
+      detail: w.t("settings.openAnnotateDetail", "Hand the shot straight to Omasnap"),
+      value: s.openAnnotate, action: "toggle-setting", key: "openAnnotate" },
+    { kind: "heading", id: "h-files", label: w.t("settings.groupFiles", "Files") },
+    { kind: "action", id: "exportDir", icon: ICON.open,
+      label: w.t("settings.exportDir", "Export folder"),
+      detail: effective,
+      value: s.exportDir
+        ? w.t("settings.exportDirCustom", "custom")
+        : w.t("settings.exportDirDefault", "default"),
       action: "choose-export-dir" },
     s.exportDir ? { kind: "action", id: "resetExportDir", icon: ICON.back,
-      label: "Use the default folder", detail: fallbackDir,
+      label: w.t("settings.resetExportDir", "Use the default folder"), detail: fallbackDir,
       action: "reset-export-dir" } : null,
-    { kind: "value", id: "optimizeShots", icon: ICON.image, label: "Re-compress saved shots",
-      detail: "After the card is up, never in front of it", value: optimizeLabel(s.optimizeShots),
-      action: "cycle-optimize" },
-    { kind: "toggle", id: "confirmDelete", icon: ICON.alert, label: "Confirm deletion",
-      detail: "Ask before a screenshot is deleted", value: s.confirmDelete,
-      action: "toggle-setting", key: "confirmDelete" },
-    { kind: "value", id: "cardWidth", icon: ICON.window, label: "Card width",
-      detail: "The card and its preview grow together", value: cardWidthLabel(s.cardWidth),
-      action: "cycle-card-width" },
-    { kind: "value", id: "deleteMode", icon: ICON.trash, label: "Delete to",
-      detail: "Where a deleted screenshot goes", value: deleteModeLabel(s.deleteMode),
-      action: "cycle-delete-mode" },
+    { kind: "value", id: "optimizeShots", icon: ICON.image,
+      label: w.t("settings.optimizeShots", "Re-compress saved shots"),
+      detail: w.t("settings.optimizeShotsDetail", "After the card is up, never in front of it"),
+      value: optimizeLabel(s.optimizeShots, words), action: "cycle-optimize" },
+    { kind: "toggle", id: "confirmDelete", icon: ICON.alert,
+      label: w.t("settings.confirmDelete", "Confirm deletion"),
+      detail: w.t("settings.confirmDeleteDetail", "Ask before a screenshot is deleted"),
+      value: s.confirmDelete, action: "toggle-setting", key: "confirmDelete" },
+    { kind: "value", id: "cardWidth", icon: ICON.window,
+      label: w.t("settings.cardWidth", "Card width"),
+      detail: w.t("settings.cardWidthDetail", "The card and its preview grow together"),
+      value: cardWidthLabel(s.cardWidth, words), action: "cycle-card-width" },
+    { kind: "value", id: "deleteMode", icon: ICON.trash,
+      label: w.t("settings.deleteMode", "Delete to"),
+      detail: w.t("settings.deleteModeDetail", "Where a deleted screenshot goes"),
+      value: deleteModeLabel(s.deleteMode, words), action: "cycle-delete-mode" },
     { kind: "separator", id: "sep-line-about" },
-    { kind: "action", id: "about", icon: ICON.about, label: "About Snapmenu",
-      detail: "Version, paths and keybindings", value: "v" + VERSION, action: "about" },
+    { kind: "action", id: "about", icon: ICON.about,
+      label: w.t("settings.about", "About Snapmenu"),
+      detail: w.t("settings.aboutDetail", "Version, paths and keybindings"),
+      value: "v" + VERSION, action: "about" },
     { kind: "separator", id: "sep-line-settings-back" },
-    { kind: "action", id: "back", icon: ICON.back, label: "Back to Menu",
-      detail: "Esc", action: "menu" }
+    { kind: "action", id: "back", icon: ICON.back,
+      label: w.t("result.back", "Back to Menu"),
+      detail: "Esc", action: "back" }
   ]
   return rows.filter(function (row) { return row !== null })
 }
 
-function aboutRows(state) {
+function aboutRows(state, words) {
   var s = state || {}
+  var w = resolveWords(words)
   return [
     { kind: "info", id: "version", icon: ICON.about, label: "Snapmenu", value: "v" + VERSION },
     // About says what this plugin is, not how it or anything else is configured:
     // no settings, and nothing read back out of the desktop's own config. The
     // export folder lives in Settings, and the card's Reveal row opens the folder.
-    { kind: "info", id: "plugin-dir", icon: ICON.settings, label: "Plugin folder", value: String(s.pluginDir || "") },
-    { kind: "info", id: "author", icon: ICON.author, label: "Author",
-      value: "Mathias Bogaert" },
-    { kind: "info", id: "license", icon: ICON.about, label: "License", value: "MIT" },
+    { kind: "info", id: "plugin-dir", icon: ICON.settings,
+      label: w.t("about.pluginDir", "Plugin folder"), value: String(s.pluginDir || "") },
+    { kind: "info", id: "author", icon: ICON.author,
+      label: w.t("about.authorLabel", "Author"), value: "Mathias Bogaert" },
+    { kind: "info", id: "license", icon: ICON.about,
+      label: w.t("about.licenseLabel", "License"), value: "MIT" },
     // A real link out, not a URL to retype: Enter opens it in the browser.
-    { kind: "action", id: "github", icon: ICON.github, label: "GitHub",
+    { kind: "action", id: "github", icon: ICON.github,
+      label: w.t("about.github", "GitHub"),
       detail: "github.com/analytically", action: "open-url",
       url: "https://github.com/analytically" },
-    { kind: "action", id: "homepage", icon: ICON.camera, label: "Project page",
+    { kind: "action", id: "homepage", icon: ICON.camera,
+      label: w.t("about.projectPage", "Project page"),
       detail: "github.com/analytically/snapmenu", action: "open-url",
       url: "https://github.com/analytically/snapmenu" },
     { kind: "separator", id: "sep-line-about" },
-    { kind: "action", id: "back", icon: ICON.back, label: "Back to Menu",
-      detail: "Esc", action: "menu" }
+    { kind: "action", id: "back", icon: ICON.back,
+      label: w.t("result.back", "Back to Menu"),
+      detail: "Esc", action: "back" }
   ]
 }
 
 // --------------------------------------------------------------- navigation
+
+// What pressing Escape (or Backspace / Left on settings & about / the back row)
+// does: pop back through stages visited inside the overlay, and dismiss when at
+// the root (including fresh captures and sub-stages opened directly from the
+// bar dropdown or IPC).
+function escapeAction(stage, stageStack) {
+  var current = String(stage || "menu")
+  if (current === "menu") {
+    return { action: "dismiss", nextStage: "", nextStack: [] }
+  }
+  var stack = Array.isArray(stageStack) ? stageStack.slice() : []
+  if (stack.length > 0) {
+    var previous = String(stack.pop() || "menu")
+    return { action: "stage", nextStage: previous, nextStack: stack }
+  }
+  return { action: "dismiss", nextStage: "", nextStack: [] }
+}
 
 function rowSelectable(row) {
   if (!row) return false

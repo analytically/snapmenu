@@ -32,6 +32,23 @@ Item {
   property int delay: Model.timerState().armedDelay
   property var unsubscribeTimer: null
 
+  Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  readonly property var words: {
+    var _ = strings.strings
+    var _dec = I18n.decimal
+    var _zero = I18n.zeroDigit
+    return {
+      t: function (key, fallback) { return strings.t(key, fallback) },
+      tn: function (key, count, fallback) { return strings.tn(key, count, fallback) },
+      fmt: function (value, decimals) { return I18n.formatNumber(value, decimals) }
+    }
+  }
+  onWordsChanged: root.rebuildRows(true)
+
   property bool hasPrevious: false
   onHasPreviousChanged: if (root.opened) root.rebuildRows(true)
   // Set by the probe below and read when the rows are built, so both surfaces offer
@@ -93,7 +110,7 @@ Item {
       hasClipboardImage: root.hasClipboardImage
       // No shot count here: the dropdown does not need to walk the export
       // folder to be useful, and the row says so instead of guessing zero.
-    })
+    }, root.words)
     root.selectedIndex = preserveCursor === true
       ? Model.clampIndex(root.rows, root.selectedIndex)
       : Model.firstEnabledIndex(root.rows)
@@ -166,7 +183,7 @@ Item {
   // file, and a path or a paragraph on the clipboard has nothing for it to open.
   Process {
     id: clipboardProc
-    command: ["/usr/bin/wl-paste", "--list-types"]
+    command: ["/usr/bin/timeout", "--kill-after=1", "2", "/usr/bin/wl-paste", "--list-types"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.hasClipboardImage = Model.clipboardHasImage(String(text || ""))

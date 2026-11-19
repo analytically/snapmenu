@@ -42,6 +42,15 @@ GRIM="${SNAPMENU_GRIM:-/usr/bin/grim}"
 PNG_LEVEL="${SNAPMENU_PNG_LEVEL:-1}"
 HYPRCTL="${SNAPMENU_HYPRCTL:-/usr/bin/hyprctl}"
 WL_PASTE="${SNAPMENU_WL_PASTE:-/usr/bin/wl-paste}"
+TIMEOUT_BIN="${SNAPMENU_TIMEOUT:-/usr/bin/timeout}"
+# Producer-side resource limits for clipboard imports: a clipboard owner
+# advertising an image MIME type controls an untrusted pipe, so cap both total
+# bytes (50 MiB default) and wall-clock transfer duration (5 s default).
+CLIPBOARD_MAX_BYTES="${SNAPMENU_CLIPBOARD_MAX_BYTES:-52428800}"
+[[ $CLIPBOARD_MAX_BYTES =~ ^[0-9]+$ ]] && ((CLIPBOARD_MAX_BYTES > 0)) || CLIPBOARD_MAX_BYTES=52428800
+CLIPBOARD_TIMEOUT="${SNAPMENU_CLIPBOARD_TIMEOUT:-5}"
+[[ $CLIPBOARD_TIMEOUT =~ ^[0-9]+$ ]] && ((CLIPBOARD_TIMEOUT > 0)) || CLIPBOARD_TIMEOUT=5
+CLIPBOARD_TMP=""
 MAGICK="${SNAPMENU_MAGICK:-/usr/bin/magick}"
 VIPS="${SNAPMENU_VIPS:-/usr/bin/vips}"
 CONVERT="${SNAPMENU_CONVERT:-/usr/bin/convert}"
@@ -467,7 +476,11 @@ restore_cursors() {
     "$HYPRCTL" keyword cursor:no_hardware_cursors "$ORIGINAL_CURSORS" >/dev/null 2>&1
   CURSORS_CHANGED=0
 }
-trap restore_cursors EXIT
+cleanup_on_exit() {
+  [[ -n $CLIPBOARD_TMP ]] && rm -f -- "$CLIPBOARD_TMP" 2>/dev/null
+  restore_cursors
+}
+trap cleanup_on_exit EXIT
 
 # --------------------------------------------------------------- animations
 
@@ -690,12 +703,13 @@ fi
 # ------------------------------------------------------------------ others
 
 if ((FROM_CLIPBOARD)); then
-  [[ -x $WL_PASTE ]] || {
+  [[ -x $WL_PASTE && -x $TIMEOUT_BIN ]] || {
     emit_fail no-image
     exit 0
   }
 
-  types=$("$WL_PASTE" --list-types 2>/dev/null || true)
+  types=$("$TIMEOUT_BIN" --kill-after=1 "$CLIPBOARD_TIMEOUT" \
+    "$WL_PASTE" --list-types 2>/dev/null | /usr/bin/head -c 65536 || true)
   mime=""
   for candidate in image/png image/jpeg image/webp image/gif image/bmp image/tiff; do
     if grep -qx "$candidate" <<<"$types"; then
@@ -719,12 +733,38 @@ if ((FROM_CLIPBOARD)); then
     exit 0
   }
   file=$(unique_path "$dir" "clipboard-$(stamp)" "$ext")
+  CLIPBOARD_TMP="$(dirname -- "$file")/.$(basename -- "$file").part"
 
-  if ! "$WL_PASTE" --type "$mime" >"$file" 2>/dev/null || [[ ! -s $file ]]; then
-    rm -f "$file"
+  "$TIMEOUT_BIN" --kill-after=1 "$CLIPBOARD_TIMEOUT" \
+    "$WL_PASTE" --type "$mime" 2>/dev/null \
+    | /usr/bin/head -c "$((CLIPBOARD_MAX_BYTES + 1))" >"$CLIPBOARD_TMP"
+  paste_rc=("${PIPESTATUS[@]}")
+
+  size=$(stat -c '%s' -- "$CLIPBOARD_TMP" 2>/dev/null) || size=0
+  [[ $size =~ ^[0-9]+$ ]] || size=0
+
+  if ((size > CLIPBOARD_MAX_BYTES)); then
+    rm -f -- "$CLIPBOARD_TMP"
+    CLIPBOARD_TMP=""
+    emit_fail clipboard-too-large
+    exit 0
+  fi
+
+  if ((paste_rc[0] == 124 || paste_rc[0] == 137)); then
+    rm -f -- "$CLIPBOARD_TMP"
+    CLIPBOARD_TMP=""
+    emit_fail clipboard-timeout
+    exit 0
+  fi
+
+  if ((paste_rc[0] != 0 || paste_rc[1] != 0 || size == 0)) \
+    || ! mv -f -- "$CLIPBOARD_TMP" "$file" 2>/dev/null; then
+    rm -f -- "$CLIPBOARD_TMP" "$file"
+    CLIPBOARD_TMP=""
     emit_fail clipboard-failed
     exit 0
   fi
+  CLIPBOARD_TMP=""
 
   remember_shot "$file"
   read -r reported_width reported_height <<<"$(reported_size "$file" 0 0)"

@@ -5,7 +5,8 @@
 // scope, then hand the exports back as an object.
 //
 //   node --test tests/
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
@@ -32,9 +33,10 @@ const EXPORTS = [
   "optimizeLabel", "nextOptimize", "parseOptimizeResult",
   "historyRows", "resultRows", "settingsRows", "aboutRows", "normalizeDrag", "dragRect",
   "dragConstraintLabel", "dragModeFor", "globalGeometry", "clipRectToBounds", "localRects", "rectAt",
-  "rectArea", "windowRects", "nextRect", "rectLabel", "rowSelectable", "clampIndex",
+  "rectArea", "windowRects", "nextRect", "rectLabel", "escapeAction", "rowSelectable", "clampIndex",
   "firstEnabledIndex", "nearestEnabled", "nextEnabledIndex", "nthEnabledIndex", "stepShotRow", "shotAge",
-  "copyDetail", "copyRemovesTemp",
+  "copyDetail", "copyRemovesTemp", "deleteMessage", "stageTitle", "footerHint",
+  "fillArgs", "resolveWords",
   "ratioLabel", "ratioName", "dimensionLabel",
   "RATIOS", "RATIO_TOLERANCE", "normalizeCardWidth", "cardWidthLabel", "nextCardWidth", "prevCardWidth",
   "dragCardWidth", "CARD_WIDTHS"
@@ -47,7 +49,7 @@ const Model = new Function(
 test("about-screen version matches the marketplace manifest", () => {
   const manifest = JSON.parse(readFileSync(join(here, "..", "manifest.json"), "utf8"))
   assert.equal(Model.VERSION, manifest.version)
-  assert.equal(Model.VERSION, "0.4.0")
+  assert.equal(Model.VERSION, "0.5.0")
 })
 
 test("plugin identity is a valid, non-reserved id", () => {
@@ -451,12 +453,14 @@ test("legendText explains each mode's gestures", () => {
 
 test("reasonMessage covers every reason the helper emits", () => {
   for (const reason of ["cancelled", "no-previous", "no-image", "clipboard-failed",
+    "clipboard-too-large", "clipboard-timeout",
     "grim-failed", "grim-missing", "helper-failed", "write-failed",
     "picker-missing", "no-output", "freeze-failed", "no-monitor", "no-request", "delete-failed"]) {
     const message = Model.reasonMessage(reason)
     assert.equal(typeof message, "string")
     assert.ok(message.length > 0, reason)
     assert.ok(!message.includes("undefined"), reason)
+    assert.ok(!message.startsWith("Capture failed: "), `${reason} has its own message`)
   }
   assert.match(Model.reasonMessage("weird-new-reason"), /weird-new-reason/)
 })
@@ -1507,6 +1511,13 @@ test("QML wiring guards: opened state, result dimensions, card drag bounds and d
   assert.match(snapmenu, /WlrLayershell\.keyboardFocus:\s*root\.opened\s*&&\s*!root\.countingDown\s*\?\s*WlrKeyboardFocus\.Exclusive\s*:\s*WlrKeyboardFocus\.None/)
   assert.match(snapmenu, /mask:\s*root\.countingDown\s*\?\s*countdownMask\s*:\s*null/)
   assert.doesNotMatch(snapmenu, /Esc to cancel/)
+
+  // Clipboard producer safety: --list-types probes run under /usr/bin/timeout and
+  // Open from Clipboard is guarded by clipboardWatchdog + stopped on close().
+  assert.match(menuPopout, /"\/usr\/bin\/timeout"[^]*?"\/usr\/bin\/wl-paste",\s*"--list-types"/)
+  assert.match(snapmenu, /"\/usr\/bin\/timeout"[^]*?"\/usr\/bin\/wl-paste",\s*"--list-types"/)
+  assert.match(snapmenu, /id:\s*clipboardWatchdog/)
+  assert.match(snapmenu, /if\s*\(\s*clipboardProc\.running\s*\)\s*clipboardProc\.running\s*=\s*false/)
 })
 
 test("self-timer is one-shot, synced across surfaces, and keeps the popup open when cycled", () => {
@@ -1559,4 +1570,165 @@ test("self-timer is one-shot, synced across surfaces, and keeps the popup open w
     unsubscribe()
     Model.setTimerState({ armedDelay: 0, countingDown: false, countdown: 0 })
   }
+})
+
+test("i18n: every code key matches en.json, and all 50 Omarchy locales are complete", () => {
+  const require = createRequire(import.meta.url)
+  const Plural = require("/usr/share/omarchy/shell/Commons/Plural.js")
+  const Numbers = require("/usr/share/omarchy/shell/Commons/Numbers.js")
+  const locales = JSON.parse(readFileSync("/usr/share/omarchy/default/i18n/locales.json", "utf8"))
+  const i18nDir = join(here, "..", "i18n")
+  const en = JSON.parse(readFileSync(join(i18nDir, "en.json"), "utf8"))
+  const enKeys = Object.keys(en).sort()
+  assert.ok(enKeys.length >= 90, "en.json holds the full plugin catalog")
+
+  // 1) Every key referenced via t("...", "fallback") across SnapmenuModel.js and *.qml
+  //    exists in en.json and agrees with its inline English fallback.
+  for (const choiceList of [Model.GLAZE_CHOICES, Model.DIM_CHOICES, Model.OPTIMIZE_CHOICES,
+    Model.CARD_WIDTHS, Model.DELETE_MODES, Model.RATIOS.filter((r) => r.key)]) {
+    for (const item of choiceList) {
+      assert.equal(en[item.key], item.name || item.label, `${item.key} matches en.json`)
+    }
+  }
+  const codeSources = [
+    readFileSync(join(here, "..", "SnapmenuModel.js"), "utf8"),
+    ...readdirSync(join(here, "..")).filter((f) => f.endsWith(".qml"))
+      .map((f) => readFileSync(join(here, "..", f), "utf8"))
+  ]
+  const tCall = /\b(?:w|strings)\.t\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)/g
+  const tnModelCall = /\bw\.tn\(\s*"([^"]+)"\s*,[^,]+,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)/g
+  for (const src of codeSources) {
+    let m
+    while ((m = tCall.exec(src)) !== null) {
+      assert.equal(en[m[1]], m[2], `en.json[${m[1]}] matches inline fallback`)
+    }
+    while ((m = tnModelCall.exec(src)) !== null) {
+      assert.equal(en[m[1]].one, m[2], `en.json[${m[1]}].one matches inline fallback`)
+      assert.equal(en[m[1]].other, m[3], `en.json[${m[1]}].other matches inline fallback`)
+    }
+  }
+
+  const placeholdersOf = (str) => [...new Set(String(str).match(/%[1-9]/g) || [])].sort()
+
+  // 2) Every one of Omarchy's 50 locales ships in i18n/<code>.json with identical keys,
+  //    preserved %1/%2 placeholders, and complete CLDR plural categories per Plural.js.
+  const localeCodes = Object.keys(locales).sort()
+  assert.equal(localeCodes.length, 50)
+  for (const code of localeCodes) {
+    const file = join(i18nDir, `${code}.json`)
+    assert.ok(existsSync(file), `missing catalog i18n/${code}.json`)
+    const catalog = JSON.parse(readFileSync(file, "utf8"))
+    assert.deepEqual(Object.keys(catalog).sort(), enKeys, `keys in ${code}.json match en.json`)
+
+    const requiredPluralCats = Plural.categories(code)
+    for (const key of enKeys) {
+      const enVal = en[key]
+      const locVal = catalog[key]
+      if (typeof enVal === "string") {
+        assert.equal(typeof locVal, "string", `${code}:${key} must be a string`)
+        assert.ok(locVal.trim().length > 0, `${code}:${key} must not be empty`)
+        assert.deepEqual(placeholdersOf(locVal), placeholdersOf(enVal),
+          `${code}:${key} preserves placeholders`)
+      } else {
+        assert.equal(typeof locVal, "object", `${code}:${key} must be a plural object`)
+        assert.ok(locVal && !Array.isArray(locVal), `${code}:${key} must be a plain object`)
+        const expectedPh = placeholdersOf(enVal.other)
+        for (const cat of requiredPluralCats) {
+          assert.equal(typeof locVal[cat], "string",
+            `${code}:${key} missing CLDR plural category '${cat}'`)
+          assert.ok(locVal[cat].trim().length > 0, `${code}:${key}.${cat} must not be empty`)
+          assert.deepEqual(placeholdersOf(locVal[cat]), expectedPh,
+            `${code}:${key}.${cat} preserves placeholders`)
+        }
+      }
+    }
+  }
+
+  // 3) End-to-end rendering with localized numbers, plurals, and non-English catalogs.
+  const wordsFor = (code) => {
+    const catalog = JSON.parse(readFileSync(join(i18nDir, `${code}.json`), "utf8"))
+    const meta = locales[code] || {}
+    return {
+      t: (key, fallback) => typeof catalog[key] === "string" ? catalog[key] : fallback,
+      tn: (key, count, fallback) => Plural.pick(catalog[key], code, count) || fallback,
+      fmt: (value, decimals) => Numbers.format(value, decimals, meta.decimal || ".", meta.zeroDigit || "0"),
+      date: (ms) => new Date(ms).toISOString().slice(0, 10)
+    }
+  }
+
+  // Danish uses comma decimal separator ("5,5 MB").
+  const daWords = wordsFor("da")
+  assert.equal(Model.formatBytes(5.5 * 1024 * 1024, daWords), "5,5 MB")
+  assert.notEqual(Model.menuRows({ shotCount: 3 }, daWords)[0].label, "Capture Region or Window")
+
+  // Persian uses Eastern Arabic digits and hides <45s shotAge even when translated.
+  const faWords = wordsFor("fa")
+  assert.equal(Model.formatBytes(5.5 * 1024 * 1024, faWords), "۵٫۵ MB")
+  const now = 1_700_000_600_000
+  assert.equal(Model.shotAge([{ path: "/p/a.png", mtime: now - 5_000 }], "/p/a.png", now, faWords), "")
+  assert.notEqual(Model.shotAge([{ path: "/p/a.png", mtime: now - 120_000 }], "/p/a.png", now, faWords), "")
+
+  // Russian and Arabic exercise multi-category CLDR plurals (one/few/many, zero/one/two/few/many/other).
+  const ruWords = wordsFor("ru")
+  assert.notEqual(Model.shotCountLabel(1, ruWords), Model.shotCountLabel(2, ruWords))
+  assert.notEqual(Model.shotCountLabel(2, ruWords), Model.shotCountLabel(5, ruWords))
+  const arWords = wordsFor("ar")
+  assert.notEqual(Model.shotCountLabel(1, arWords), Model.shotCountLabel(2, arWords))
+  assert.notEqual(Model.shotCountLabel(2, arWords), Model.shotCountLabel(5, arWords))
+
+  // Whole-sentence deleteMessage reorders cleanly without glued English fragments.
+  assert.match(Model.deleteMessage({ ok: true, mode: "trash" }, "shot.png", daWords), /shot\.png/)
+  assert.match(Model.deleteMessage({ ok: false, reason: "delete-failed" }, "shot.png", daWords), /shot\.png/)
+
+  // 4) QML RTL & Translations wiring guards.
+  for (const qmlFile of ["BarWidget.qml", "MenuPopout.qml", "Snapmenu.qml"]) {
+    const content = readFileSync(join(here, "..", qmlFile), "utf8")
+    assert.match(content, /Translations\s*\{[^}]*directory:\s*Qt\.resolvedUrl\("i18n"\)/,
+      `${qmlFile} mounts Commons.Translations on i18n/`)
+  }
+  const snapmenu = readFileSync(join(here, "..", "Snapmenu.qml"), "utf8")
+  assert.match(snapmenu, /Qt\.locale\(I18n\.formatLocale\)/)
+  assert.doesNotMatch(snapmenu, /Qt\.locale\(\s*\)/)
+  assert.match(snapmenu, /LayoutMirroring\.enabled:\s*I18n\.rightToLeft/)
+  assert.match(snapmenu, /Util\.readingKey\(event\)/)
+  assert.match(snapmenu, /I18n\.rightToLeft\s*\?\s*Model\.ICON\.chevronRight\s*:\s*Model\.ICON\.chevronLeft/)
+})
+
+test("Escape dismisses standalone sub-stages and pops nested overlay stages", () => {
+  // Opened directly from the bar dropdown (empty stack): Escape dismisses.
+  assert.deepEqual(Model.escapeAction("settings", []), { action: "dismiss", nextStage: "", nextStack: [] })
+  assert.deepEqual(Model.escapeAction("history", []), { action: "dismiss", nextStage: "", nextStack: [] })
+  assert.deepEqual(Model.escapeAction("about", []), { action: "dismiss", nextStage: "", nextStack: [] })
+
+  // Opened settings from bar dropdown, then navigated into about: Escape steps back to settings, then dismisses.
+  const fromAbout = Model.escapeAction("about", ["settings"])
+  assert.deepEqual(fromAbout, { action: "stage", nextStage: "settings", nextStack: [] })
+  assert.deepEqual(Model.escapeAction(fromAbout.nextStage, fromAbout.nextStack),
+    { action: "dismiss", nextStage: "", nextStack: [] })
+
+  // Opened from the full overlay menu -> settings -> about: pops in order.
+  const step1 = Model.escapeAction("about", ["menu", "settings"])
+  assert.deepEqual(step1, { action: "stage", nextStage: "settings", nextStack: ["menu"] })
+  const step2 = Model.escapeAction(step1.nextStage, step1.nextStack)
+  assert.deepEqual(step2, { action: "stage", nextStage: "menu", nextStack: [] })
+  assert.deepEqual(Model.escapeAction(step2.nextStage, step2.nextStack),
+    { action: "dismiss", nextStage: "", nextStack: [] })
+
+  // Fresh capture (empty stack) dismisses on Escape; shot opened from history pops back to history.
+  assert.deepEqual(Model.escapeAction("result", []),
+    { action: "dismiss", nextStage: "", nextStack: [] })
+  assert.deepEqual(Model.escapeAction("result", ["history"]),
+    { action: "stage", nextStage: "history", nextStack: [] })
+
+  // Sub-stage back rows delegate to goBack ("back"), never hardcoding "menu".
+  assert.equal(Model.historyRows([], 0).find((r) => r.id === "back").action, "back")
+  assert.equal(Model.settingsRows({}, {}).find((r) => r.id === "back").action, "back")
+  assert.equal(Model.aboutRows({}).find((r) => r.id === "back").action, "back")
+
+  // QML wiring guard: goBack delegates to Model.escapeAction, Backspace/Left step back, and stepHistory scrolls.
+  const snapmenu = readFileSync(join(here, "..", "Snapmenu.qml"), "utf8")
+  assert.match(snapmenu, /Model\.escapeAction\(root\.stage,\s*root\.stageStack\)/)
+  assert.match(snapmenu, /function pushStage\(name\)/)
+  assert.match(snapmenu, /Qt\.Key_Backspace/)
+  assert.match(snapmenu, /function stepHistory\([\s\S]*?positionViewAtIndex\(root\.selectedIndex/)
 })

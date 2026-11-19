@@ -24,6 +24,7 @@ PanelWindow {
   property string freezePath: ""
   property var rects: []
   property string mode: "region"
+  property var words: null
   // While the caller crops, the chrome goes away but the frozen frame stays.
   property bool capturing: false
   // Dimming around the selection, driven by the Selection dim setting. Off by
@@ -94,7 +95,7 @@ PanelWindow {
   // Says what a gesture will do, and names the window the pointer or Tab has
   // picked. The unified mode is the only one that needs explaining.
   function legendText() {
-    return Model.legendText(mode)
+    return Model.legendText(mode, selector.words)
   }
 
   function reset() {
@@ -307,6 +308,8 @@ PanelWindow {
         id: legendRow
         anchors.centerIn: parent
         spacing: Style.space(8)
+        LayoutMirroring.enabled: I18n.rightToLeft
+        LayoutMirroring.childrenInherit: true
 
         Text {
           textFormat: Text.PlainText
@@ -332,10 +335,10 @@ PanelWindow {
           visible: selector.dragging || selector.showRect
           text: {
             var label = selector.dragging
-              ? Model.rectLabel(selector.selection)
-              : Model.rectLabel(selector.activeRect)
+              ? Model.rectLabel(selector.selection, selector.words)
+              : Model.rectLabel(selector.activeRect, selector.words)
             var constraint = selector.dragging
-              ? Model.dragConstraintLabel(selector.dragMode) : ""
+              ? Model.dragConstraintLabel(selector.dragMode, selector.words) : ""
             return constraint ? ("—  " + label + "  ·  " + constraint) : ("—  " + label)
           }
           color: Color.accent
@@ -382,7 +385,7 @@ PanelWindow {
         id: labelText
         anchors.centerIn: parent
         textFormat: Text.PlainText
-        text: Model.dimensionLabel(chrome.rect.width, chrome.rect.height)
+        text: Model.dimensionLabel(chrome.rect.width, chrome.rect.height, selector.words)
         color: Color.foreground
         font.family: Style.font.menuFamily
         font.pixelSize: Style.font.body

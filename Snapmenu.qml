@@ -65,6 +65,7 @@ Item {
   property bool hasClipboardImage: false
 
   property string stage: "menu"
+  property var stageStack: []
   property string currentFile: ""
   property int currentWidth: 0
   property int currentHeight: 0
@@ -162,21 +163,41 @@ Item {
   // taken right after the card unmaps cannot contain a ghost of it.
   property bool animationsDisabled: false
 
+  Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  readonly property var formatLocale: Qt.locale(I18n.formatLocale)
+
+  readonly property var words: {
+    var _ = strings.strings
+    var _dec = I18n.decimal
+    var _zero = I18n.zeroDigit
+    var locale = root.formatLocale
+    return {
+      t: function (key, fallback) { return strings.t(key, fallback) },
+      tn: function (key, count, fallback) { return strings.tn(key, count, fallback) },
+      fmt: function (value, decimals) { return I18n.formatNumber(value, decimals) },
+      date: function (ms) { return new Date(ms).toLocaleDateString(locale, Locale.ShortFormat) }
+    }
+  }
+
   readonly property var rows: {
-    if (root.stage === "history") return Model.historyRows(root.shots, root.nowMs)
-    if (root.stage === "result") return Model.resultRows(root.currentFile, root.clipboardBackend)
+    if (root.stage === "history") return Model.historyRows(root.shots, root.nowMs, root.words)
+    if (root.stage === "result") return Model.resultRows(root.currentFile, root.clipboardBackend, root.words)
     if (root.stage === "settings") {
       return Model.settingsRows(root.settings, {
         effective: root.shotDir,
         default: root.defaultShotDir
-      })
+      }, root.words)
     }
     if (root.stage === "about") {
       return Model.aboutRows({
         shotDir: root.shotDir,
         pluginDir: root.pluginDir,
         barHint: "Super + Shift + S"
-      })
+      }, root.words)
     }
     return Model.menuRows({
       hasPrevious: root.hasPrevious,
@@ -184,7 +205,7 @@ Item {
       delay: root.armedDelay,
       recording: root.recording,
       shotCount: root.shots.length
-    })
+    }, root.words)
   }
 
   readonly property color scrim: Color.menu.scrim
@@ -255,11 +276,14 @@ Item {
     }
 
     if (payload.path) {
+      root.stageStack = []
       root.setResultFile(String(payload.path), 0, 0, false)
       root.setStage("result")
     } else if (payload.stage) {
+      root.stageStack = []
       root.setStage(String(payload.stage))
     } else {
+      root.stageStack = []
       root.setStage("menu")
     }
 
@@ -282,8 +306,11 @@ Item {
     if (freezeProc.running) freezeProc.running = false
     if (rectsProc.running) rectsProc.running = false
     if (cropProc.running) cropProc.running = false
+    if (clipboardProc.running) clipboardProc.running = false
     cropWatchdog.stop()
+    clipboardWatchdog.stop()
     root.opened = false
+    root.stageStack = []
     Model.clearCountdown()
     root.busy = false
     root.deleteConfirmOpen = false
@@ -336,6 +363,14 @@ Item {
     root.currentWidth = isFinite(Number(width)) && Number(width) > 0 ? Math.round(Number(width)) : 0
     root.currentHeight = isFinite(Number(height)) && Number(height) > 0 ? Math.round(Number(height)) : 0
     root.currentTemporary = temporary === true
+  }
+
+  function pushStage(name) {
+    var target = String(name || "menu")
+    if (root.stage && root.stage !== target) {
+      root.stageStack = root.stageStack.concat([root.stage])
+    }
+    root.setStage(target)
   }
 
   function setStage(name) {
@@ -404,7 +439,7 @@ Item {
 
     var hasEntry = Model.entryFromShellConfig(root.shellConfigRaw, Model.PLUGIN_ID) !== null
     if (!hasEntry) {
-      root.notify("Settings are session-only until Snapmenu sits on the bar")
+      root.notify(strings.t("toast.sessionOnlySettings", "Settings are session-only until Snapmenu sits on the bar"))
       return
     }
     if (root.shell && typeof root.shell.updateEntryInline === "function") {
@@ -451,7 +486,7 @@ Item {
     root.busy = false
     root.pendingMode = ""
     root.dismiss()
-    root.notify("Capture cancelled")
+    root.notify(Model.reasonMessage("cancelled", root.words))
   }
 
   // Get our layer surface off the screen *before* grim runs, with a short
@@ -587,7 +622,7 @@ Item {
     root.pendingMode = ""
     root.setStage("menu")
     root.opened = true
-    root.notify(Model.reasonMessage(reason))
+    root.notify(Model.reasonMessage(reason, root.words))
   }
 
   function finishCapture(stdout, exitCode) {
@@ -602,15 +637,9 @@ Item {
     if (!result.ok) {
       if (!result.reason) result.reason = exitCode === 0 || exitCode === undefined
         ? "no-output" : "helper-failed"
-      if (result.reason === "cancelled") {
-        root.setStage("menu")
-        root.opened = true
-        root.notify("Capture cancelled")
-        return
-      }
       root.setStage("menu")
       root.opened = true
-      root.notify(Model.reasonMessage(result.reason))
+      root.notify(Model.reasonMessage(result.reason, root.words))
       return
     }
 
@@ -649,6 +678,7 @@ Item {
     }
 
     if (root.settings.showResult) {
+      root.stageStack = []
       root.setStage("result")
       root.opened = true
       root.focusCard()
@@ -660,8 +690,9 @@ Item {
     // and the notification below is the only thing that mentions it.
     if (temporary && !copied) root.removeFile(result.path, true)
     var kept = !result.temporary || root.settings.saveToDisk
-    root.notify(label + (!kept ? " was discarded"
-      : (copied ? " copied to the clipboard" : " saved")))
+    var toastKey = !kept ? "toast.shotDiscarded" : (copied ? "toast.shotCopied" : "toast.shotSaved")
+    var toastFallback = !kept ? "%1 was discarded" : (copied ? "%1 copied to the clipboard" : "%1 saved")
+    root.notify(Model.fillArgs(strings.t(toastKey, toastFallback), [label]))
   }
 
   // A temporary shot the card is holding: something took it (every row that hands the
@@ -724,8 +755,11 @@ Item {
     if (result.saved) {
       // The sizes the history shows are file sizes, and this file just changed.
       if (root.stage !== "settings") root.refreshShots()
-      root.notify((result.savedBytes / 1024).toFixed(0) + " KB smaller: "
-        + Model.basename(result.path))
+      var savedKb = I18n.formatNumber(Math.round(result.savedBytes / 1024))
+      root.notify(Model.fillArgs(
+        strings.t("toast.optimizedSmaller", "%1 KB smaller: %2"),
+        [savedKb, Model.basename(result.path)]
+      ))
     }
     root.optimizingPath = ""
     root.pumpOptimize()
@@ -758,6 +792,7 @@ Item {
     var args = ["--from-clipboard"]
     if (root.settings.exportDir) args = args.concat(["--dir", root.settings.exportDir])
     clipboardProc.command = ["/usr/bin/bash", root.captureScript].concat(args)
+    clipboardWatchdog.restart()
     clipboardProc.running = true
   }
 
@@ -796,7 +831,7 @@ Item {
     root.copyFile(path, Model.copyRemovesTemp(path, root.pendingTempShot,
       root.settings.saveToDisk))
     root.afterHandoff()
-    root.notify("Copied " + Model.basename(path))
+    root.notify(Model.fillArgs(strings.t("toast.copied", "Copied %1"), [Model.basename(path)]))
   }
 
   // The image on the clipboard is invisible to a shell — pasting at a prompt
@@ -846,9 +881,7 @@ Item {
       if (root.stage === "result") root.setStage("menu")
     }
     root.refreshShots()
-    root.notify((result.ok
-      ? Model.deleteVerb(result.mode)
-      : Model.reasonMessage(result.reason || "delete-failed")) + " " + Model.basename(target))
+    root.notify(Model.deleteMessage(result, Model.basename(target), root.words))
   }
 
   function annotateFile(path) {
@@ -895,7 +928,8 @@ Item {
     pickProc.streamDone = false
     pickProc.output = ""
     pickProc.command = [root.omarchyPath + "/bin/omarchy-file-select",
-      "--title", "Snapmenu · Open image", "--extensions", "png jpg jpeg webp"]
+      "--title", strings.t("chooser.openImageTitle", "Snapmenu · Open image"),
+      "--extensions", "png jpg jpeg webp"]
     pickProc.running = true
   }
 
@@ -908,7 +942,8 @@ Item {
     dirProc.streamDone = false
     dirProc.output = ""
     dirProc.command = [root.omarchyPath + "/bin/omarchy-file-select",
-      "--title", "Snapmenu · Export folder", "--directory"]
+      "--title", strings.t("chooser.exportFolderTitle", "Snapmenu · Export folder"),
+      "--directory"]
     dirProc.running = true
   }
 
@@ -932,6 +967,7 @@ Item {
     }
 
     if (c.stage) {
+      root.stageStack = []
       root.setStage(String(c.stage))
       root.opened = true
       root.refreshEnvironment()
@@ -988,7 +1024,10 @@ Item {
       root.captureAreaAt(String(c.geometry || ""))
       return
     }
-    root.notify("Unknown command: " + (action || "?"))
+    root.notify(Model.fillArgs(
+      strings.t("toast.unknownCommand", "Unknown command: %1"),
+      [action || "?"]
+    ))
   }
 
   function activate(row) {
@@ -1013,13 +1052,14 @@ Item {
     }
     else if (action === "open") root.pickFile()
     else if (action === "from-clipboard") root.openFromClipboard()
-    else if (action === "history") { root.setStage("history"); root.refreshShots() }
-    else if (action === "settings") root.setStage("settings")
-    else if (action === "about") root.setStage("about")
-    else if (action === "menu") root.setStage("menu")
+    else if (action === "history") { root.pushStage("history"); root.refreshShots() }
+    else if (action === "settings") root.pushStage("settings")
+    else if (action === "about") root.pushStage("about")
+    else if (action === "back") { root.goBack(); return }
+    else if (action === "menu") { root.stageStack = []; root.setStage("menu") }
     else if (action === "open-shot") {
       root.setResultFile(path, 0, 0, false)
-      root.setStage("result")
+      root.pushStage("result")
     }
     else if (action === "copy") root.copyCurrent()
     else if (action === "annotate") root.annotateFile(path)
@@ -1043,7 +1083,9 @@ Item {
   function activateSelected() {
     var row = root.rows[root.selectedIndex]
     if (row && row.enabled === false) {
-      root.notify(row.id === "previous" ? Model.reasonMessage("no-previous") : "Not available")
+      root.notify(row.id === "previous"
+        ? Model.reasonMessage("no-previous", root.words)
+        : strings.t("toast.notAvailable", "Not available"))
       return
     }
     root.activate(row)
@@ -1095,6 +1137,7 @@ Item {
     var at = Model.stepShotRow(root.rows, root.selectedIndex, String(direction || "older"))
     root.cursorActive = true
     root.selectedIndex = at
+    resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
     return "ok"
   }
 
@@ -1116,12 +1159,15 @@ Item {
       root.cancelCountdown()
       return
     }
-    // The card is where a shot is finished with, so Escape closes the whole thing
-    // rather than dropping back to the menu: the shot is already saved or copied, and
-    // there is nothing left to choose from. The menu, history, settings and about are
-    // steps on the way somewhere else, so those do step back.
-    if (root.stage === "menu" || root.stage === "result") root.dismiss()
-    else root.setStage("menu")
+    // The action card and top-level menu always dismiss; sub-stages step back
+    // through stages visited inside the overlay, and dismiss directly when
+    // opened standalone from the bar dropdown or IPC.
+    var step = Model.escapeAction(root.stage, root.stageStack)
+    if (step.action === "dismiss") root.dismiss()
+    else {
+      root.stageStack = step.nextStack
+      root.setStage(step.nextStage)
+    }
   }
 
   function confirmDelete() {
@@ -1138,22 +1184,11 @@ Item {
   }
 
   function footerHint() {
-    if (root.countingDown) return "Click pill to cancel"
-    if (root.stage === "history") return "Enter open · ←→ browse · C copy · Esc back"
-    if (root.stage === "result") return "C copy · ←→ history · Esc close"
-    if (root.stage === "settings") return "Enter toggle · Esc back"
-    if (root.stage === "about") return "Esc back"
-    return "Enter run · D timer · Esc close"
+    return Model.footerHint(root.stage, root.countingDown, root.words)
   }
 
   function stageTitle() {
-    if (root.stage === "history") return "Capture History"
-    // Never the file name: a long one would run into the hint beside it and
-    // push the rows around. The shot identifies itself under the preview.
-    if (root.stage === "result") return "Screenshot"
-    if (root.stage === "settings") return "Settings"
-    if (root.stage === "about") return "About Snapmenu"
-    return "Snapmenu"
+    return Model.stageTitle(root.stage, root.words)
   }
 
   // ---------------------------------------------------------------- timers
@@ -1178,7 +1213,7 @@ Item {
     interval: 5000
     onTriggered: {
       root.trace("crop-watchdog")
-      root.notify("The crop did not finish")
+      root.notify(strings.t("toast.cropTimedOut", "The crop did not finish"))
       root.cancelSelection()
     }
   }
@@ -1321,6 +1356,27 @@ Item {
     }
   }
 
+  Timer {
+    id: clipboardWatchdog
+    // Backstop behind bin/snapmenu-capture.sh's own transfer deadline so a
+    // stalled clipboard import can never leave root.busy wedged.
+    interval: 8000
+    onTriggered: {
+      root.trace("clipboard-watchdog")
+      root.externalToken += 1
+      var fromOverlay = clipboardProc.fromOverlay
+      if (clipboardProc.running) clipboardProc.running = false
+      root.busy = false
+      if (fromOverlay) {
+        root.setStage("menu")
+        root.opened = true
+      } else {
+        root.dismiss()
+      }
+      root.notify(Model.reasonMessage("clipboard-timeout", root.words))
+    }
+  }
+
   Process {
     id: clipboardProc
     property int token: 0
@@ -1335,6 +1391,7 @@ Item {
   }
 
   function handleClipboard(stdout, fromOverlay) {
+      clipboardWatchdog.stop()
       var result = Model.parseCaptureResult(stdout)
       root.busy = false
       if (!result.ok) {
@@ -1344,7 +1401,7 @@ Item {
         } else {
           root.dismiss()
         }
-        root.notify(Model.reasonMessage(result.reason || "clipboard-failed"))
+        root.notify(Model.reasonMessage(result.reason || "clipboard-failed", root.words))
         return
       }
       root.setResultFile(result.path, result.width, result.height, false)
@@ -1425,7 +1482,7 @@ Item {
 
   Process {
     id: clipboardTypesProc
-    command: ["/usr/bin/wl-paste", "--list-types"]
+    command: ["/usr/bin/timeout", "--kill-after=1", "2", "/usr/bin/wl-paste", "--list-types"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.hasClipboardImage = Model.clipboardHasImage(String(text || ""))
@@ -1453,7 +1510,9 @@ Item {
       root.busy = false
       if (choice.status !== "selected") {
         root.dismiss()
-        if (choice.status === "failed") root.notify("Could not open image chooser")
+        if (choice.status === "failed") {
+          root.notify(strings.t("chooser.openImageFailed", "Could not open image chooser"))
+        }
         return
       }
       root.setResultFile(choice.path, 0, 0, false)
@@ -1490,7 +1549,9 @@ Item {
       if (choice.status === "selected") root.persistSettings({ exportDir: choice.path })
       root.opened = true
       root.setStage("settings")
-      if (choice.status === "failed") root.notify("Could not open folder chooser")
+      if (choice.status === "failed") {
+        root.notify(strings.t("chooser.exportFolderFailed", "Could not open folder chooser"))
+      }
     }
     onExited: function (code) {
       exitCode = code
@@ -1619,6 +1680,8 @@ Item {
     BorderSurface {
       id: countdownPill
       visible: root.countingDown
+      LayoutMirroring.enabled: I18n.rightToLeft
+      LayoutMirroring.childrenInherit: true
       // Hovering the pill turns the hint into a button: the countdown is the one
       // moment a click should cancel rather than capture.
       property bool pointerOn: false
@@ -1657,7 +1720,10 @@ Item {
 
         Text {
           textFormat: Text.PlainText
-          text: root.countdown + " s"
+          text: Model.fillArgs(
+            strings.t("countdown.seconds", "%1 s"),
+            [I18n.formatNumber(root.countdown)]
+          )
           color: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.heading
@@ -1667,8 +1733,8 @@ Item {
         Text {
           textFormat: Text.PlainText
           text: countdownPill.pointerOn
-            ? (Model.ICON.close + "  Cancel")
-            : "Click to cancel"
+            ? (Model.ICON.close + "  " + strings.t("countdown.cancel", "Cancel"))
+            : strings.t("countdown.clickToCancel", "Click to cancel")
           color: countdownPill.pointerOn ? root.selectedText : root.foreground
           opacity: countdownPill.pointerOn ? 1 : 0.55
           font.family: root.fontFamily
@@ -1740,6 +1806,8 @@ Item {
         id: keyCatcher
         anchors.fill: parent
         focus: true
+        LayoutMirroring.enabled: I18n.rightToLeft
+        LayoutMirroring.childrenInherit: true
 
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function (event) {
@@ -1762,7 +1830,14 @@ Item {
             return
           }
 
-          if (event.key === Qt.Key_Escape) {
+          var readingKey = Util.readingKey(event)
+
+          if (event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace) {
+            root.trace("key:" + event.key)
+            root.goBack()
+            event.accepted = true
+          } else if ((root.stage === "settings" || root.stage === "about")
+            && readingKey === Qt.Key_Left) {
             root.trace("key:" + event.key)
             root.goBack()
             event.accepted = true
@@ -1778,10 +1853,10 @@ Item {
           } else if (event.key === Qt.Key_PageDown) {
             root.moveCursor(6)
             event.accepted = true
-          } else if (root.stage === "history" && event.key === Qt.Key_Left) {
+          } else if (root.stage === "history" && readingKey === Qt.Key_Left) {
             root.stepHistory("older")
             event.accepted = true
-          } else if (root.stage === "history" && event.key === Qt.Key_Right) {
+          } else if (root.stage === "history" && readingKey === Qt.Key_Right) {
             root.stepHistory("newer")
             event.accepted = true
           } else if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal) {
@@ -1790,13 +1865,13 @@ Item {
           } else if (event.key === Qt.Key_Minus || event.key === Qt.Key_Underscore) {
             root.persistSettings({ cardWidth: Model.prevCardWidth(root.settings.cardWidth) })
             event.accepted = true
-          } else if (root.stage === "result" && event.key === Qt.Key_Right) {
+          } else if (root.stage === "result" && readingKey === Qt.Key_Right) {
             // Above the activate clause on purpose: → steps through the shots on the
             // card, and only Enter runs the selected row.
             root.stepShot("newer")
             event.accepted = true
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-            || event.key === Qt.Key_Right) {
+            || readingKey === Qt.Key_Right) {
             root.activateSelected()
             event.accepted = true
           } else if (event.key === Qt.Key_D && root.stage === "menu") {
@@ -1806,7 +1881,7 @@ Item {
             if (root.stage === "history" || root.stage === "result") root.copyCurrent()
             else if (root.stage === "menu") root.runCapture("region")
             event.accepted = true
-          } else if (root.stage === "result" && event.key === Qt.Key_Left) {
+          } else if (root.stage === "result" && readingKey === Qt.Key_Left) {
             root.stepShot("older")
             event.accepted = true
           } else if (event.key === Qt.Key_A && (root.stage === "result" || root.stage === "history")) {
@@ -1843,7 +1918,7 @@ Item {
             root.pickFile()
             event.accepted = true
           } else if (event.key === Qt.Key_H && root.stage === "menu") {
-            root.setStage("history")
+            root.pushStage("history")
             root.refreshShots()
             event.accepted = true
           }
@@ -1873,7 +1948,7 @@ Item {
               opacity: root.toast ? 1 : 0.5
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
-              horizontalAlignment: Text.AlignRight
+              horizontalAlignment: I18n.rightToLeft ? Text.AlignLeft : Text.AlignRight
               elide: Text.ElideRight
               width: Math.min(implicitWidth, parent.width * 0.5)
             }
@@ -1953,9 +2028,9 @@ Item {
                 // is worth saying down here is how big it is and, when the card is
                 // showing an older shot, when it was taken.
                 var parts = []
-                var dimensions = Model.dimensionLabel(root.currentWidth, root.currentHeight)
+                var dimensions = Model.dimensionLabel(root.currentWidth, root.currentHeight, root.words)
                 if (dimensions) parts.push(dimensions)
-                var age = Model.shotAge(root.shots, root.currentFile, root.nowMs)
+                var age = Model.shotAge(root.shots, root.currentFile, root.nowMs, root.words)
                 if (age) parts.push(age)
                 return parts.join("  ·  ")
               }
@@ -2019,8 +2094,8 @@ Item {
               spacing: Style.space(8)
 
               PanelActionButton {
-                iconText: Model.ICON.chevronLeft
-                tooltipText: "Older shot"
+                iconText: I18n.rightToLeft ? Model.ICON.chevronRight : Model.ICON.chevronLeft
+                tooltipText: strings.t("result.olderTooltip", "Older shot")
                 foreground: root.foreground
                 hasCursor: false
                 size: Style.space(40)
@@ -2032,8 +2107,8 @@ Item {
               }
 
               PanelActionButton {
-                iconText: Model.ICON.chevronRight
-                tooltipText: "Newer shot"
+                iconText: I18n.rightToLeft ? Model.ICON.chevronLeft : Model.ICON.chevronRight
+                tooltipText: strings.t("result.newerTooltip", "Newer shot")
                 foreground: root.foreground
                 hasCursor: false
                 size: Style.space(40)
@@ -2056,7 +2131,7 @@ Item {
                   ? root.selectedIndex
                   : Model.indexOfShot(root.shots, root.currentFile)
                 return (at >= 0 && root.shots.length > 0)
-                  ? (at + 1) + " / " + root.shots.length : ""
+                  ? I18n.formatNumber(at + 1) + " / " + I18n.formatNumber(root.shots.length) : ""
               }
               color: root.foreground
               opacity: 0.5
@@ -2071,9 +2146,12 @@ Item {
           anchors.fill: parent
           opened: root.deleteConfirmOpen
           z: 10
-          message: "Delete " + Model.basename(root.deleteTarget) + "?"
-          confirmText: "Delete"
-          cancelText: "Keep"
+          message: Model.fillArgs(
+            strings.t("confirm.deleteMessage", "Delete %1?"),
+            [Model.basename(root.deleteTarget)]
+          )
+          confirmText: strings.t("confirm.deleteButton", "Delete")
+          cancelText: strings.t("confirm.keepButton", "Keep")
           background: root.background
           foreground: root.foreground
           scrim: Util.alpha(root.background, 0.5)
@@ -2100,6 +2178,7 @@ Item {
     // coordinates by Model.localRects, and the crop uses root.freezeOrigin* directly.
     rects: root.selectorRects
     mode: root.selectorMode
+    words: root.words
     capturing: root.selectorCapturing
     glazeAlpha: root.settings.glaze
     scrimAlpha: root.settings.dim

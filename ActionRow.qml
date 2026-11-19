@@ -161,7 +161,7 @@ BorderSurface {
       // The middle goes first: a path's end is what identifies it.
       width: Math.min(implicitWidth, root.trailMaxWidth)
       elide: Text.ElideMiddle
-      horizontalAlignment: Text.AlignRight
+      horizontalAlignment: I18n.rightToLeft ? Text.AlignLeft : Text.AlignRight
       text: root.valueText
       color: root.hasCursor ? root.selectedText : root.iconColor
       opacity: root.enabled ? 0.85 : 0.4
