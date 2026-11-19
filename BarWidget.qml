@@ -22,16 +22,20 @@ BarWidget {
 
   readonly property string pluginId: "io.github.analytically.snapmenu"
 
-  readonly property int delay: {
-    var value = settings ? Number(settings.delay) : 0
-    return isFinite(value) && value > 0 ? value : 0
-  }
-
+  property int armedDelay: Model.timerState().armedDelay
+  property bool countingDown: Model.timerState().countingDown
+  property int countdown: Model.timerState().countdown
+  property var unsubscribeTimer: null
   property bool recording: false
 
   // What the glyph, its tint and its tooltip should be: the model decides, so
   // the states are unit tested (see barIcon in SnapmenuModel.js).
-  readonly property var icon: Model.barIcon({ recording: root.recording, delay: root.delay })
+  readonly property var icon: Model.barIcon({
+    recording: root.recording,
+    delay: root.armedDelay,
+    countingDown: root.countingDown,
+    countdown: root.countdown
+  })
 
   function refreshIconState() {
     if (recordProc.running) return
@@ -89,7 +93,18 @@ BarWidget {
     refreshIconState()
   }
   onSettingsChanged: injectPanel()
-  Component.onCompleted: refreshIconState()
+  Component.onCompleted: {
+    root.unsubscribeTimer = Model.onTimerStateChanged(function (next) {
+      root.armedDelay = next.armedDelay
+      root.countingDown = next.countingDown
+      root.countdown = next.countdown
+    })
+    refreshIconState()
+  }
+  Component.onDestruction: {
+    if (root.unsubscribeTimer) root.unsubscribeTimer()
+    root.unsubscribeTimer = null
+  }
 
   // BarIconButton, not a bare WidgetButton: it is the component the bar's own
   // icon widgets use, so the glyph gets the bar's icon size, the standard slot
@@ -99,15 +114,22 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.icon.glyph
+    labelText: !root.vertical && root.icon.label ? root.icon.label : ""
+    slotSize: Style.bar.iconSlot * (labelText !== "" ? 2 : 1)
     active: root.icon.tone !== "idle"
     activeColor: root.icon.tone === "recording" ? Color.urgent : Color.accent
     tooltipText: root.icon.tooltip
     onPressed: function (eventButton) {
       if (!root.bar) return
-      if (eventButton === Qt.RightButton) {
-        root.send({ action: "capture", mode: "region" })
-      } else if (eventButton === Qt.MiddleButton) {
-        root.send({ stage: "history" })
+      var buttonName = eventButton === Qt.RightButton ? "right"
+        : (eventButton === Qt.MiddleButton ? "middle" : "left")
+      var step = Model.barPressAction(buttonName, {
+        recording: root.recording,
+        countingDown: root.countingDown
+      })
+      if (step.kind === "command") {
+        root.send(step.payload)
+        if (step.payload.action === "stop-record") Qt.callLater(root.refreshIconState)
       } else {
         root.togglePanel()
       }

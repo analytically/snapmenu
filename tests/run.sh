@@ -88,8 +88,10 @@ rust_step() {
     return 0
   }
   cargo fmt --manifest-path "$crate/Cargo.toml" --check || return 1
+  cargo clippy --manifest-path "$crate/Cargo.toml" --target-dir "$LOGS/rust-target" -- -D warnings >/dev/null || return 1
+  cargo test --manifest-path "$crate/Cargo.toml" --target-dir "$LOGS/rust-target" >/dev/null || return 1
   cargo build --release --manifest-path "$crate/Cargo.toml" --target-dir "$LOGS/rust-target" >/dev/null
-  printf 'cargo build --release: clean\n'
+  printf 'cargo fmt + clippy + test + build: clean\n'
 }
 
 run_validate() {

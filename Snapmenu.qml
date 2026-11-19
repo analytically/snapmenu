@@ -101,8 +101,22 @@ Item {
   // The rectangle a capture started from a popout must watch: the popout's own card
   // area, which the popup knows and passes along. Empty for other captures.
   property string settleArea: ""
-  property int countdown: 0
-  property bool countingDown: false
+  property int armedDelay: Model.timerState().armedDelay
+  property int countdown: Model.timerState().countdown
+  property bool countingDown: Model.timerState().countingDown
+  property var unsubscribeTimer: null
+
+  Component.onCompleted: {
+    root.unsubscribeTimer = Model.onTimerStateChanged(function (next) {
+      root.armedDelay = next.armedDelay
+      root.countingDown = next.countingDown
+      root.countdown = next.countdown
+    })
+  }
+  Component.onDestruction: {
+    if (root.unsubscribeTimer) root.unsubscribeTimer()
+    root.unsubscribeTimer = null
+  }
   property bool deleteConfirmOpen: false
   property string deleteTarget: ""
   property var actionCallback: null
@@ -167,7 +181,7 @@ Item {
     return Model.menuRows({
       hasPrevious: root.hasPrevious,
       hasClipboardImage: root.hasClipboardImage,
-      delay: root.settings.delay,
+      delay: root.armedDelay,
       recording: root.recording,
       shotCount: root.shots.length
     })
@@ -200,9 +214,30 @@ Item {
       payload = {}
     }
 
+    // A command payload runs one action and shows nothing by itself: the bar
+    // dropdown sends these (see the payloads in Model.menuRows), so both
+    // surfaces execute through the same code.
+    if (payload.command && typeof payload.command === "object") {
+      var cmdAction = String(payload.command.action || "")
+      if (cmdAction !== "cancel-capture" && root.countingDown) {
+        countdownTimer.stop()
+        Model.clearCountdown()
+      }
+      root.externalToken += 1
+      root.deleteConfirmOpen = false
+      root.busy = false
+      root.toast = ""
+      root.captureFromPopout = false
+      root.settleArea = ""
+      root.trace("open:command:" + String(payload.command.action || payload.command.stage || "?"))
+      root.runCommand(payload.command)
+      return
+    }
+
+    countdownTimer.stop()
+    Model.clearCountdown()
     root.externalToken += 1
     root.deleteConfirmOpen = false
-    root.countingDown = false
     root.busy = false
     root.toast = ""
     // Set again by runCommand when this open is a capture: only a capture the
@@ -210,18 +245,17 @@ Item {
     root.captureFromPopout = false
     root.settleArea = ""
 
-    // A command payload runs one action and shows nothing by itself: the bar
-    // dropdown sends these (see the payloads in Model.menuRows), so both
-    // surfaces execute through the same code.
-    if (payload.command && typeof payload.command === "object") {
-      root.trace("open:command:" + String(payload.command.action || payload.command.stage || "?"))
-      root.runCommand(payload.command)
+    if (payload.delay !== undefined && payload.delay !== null) {
+      var requested = Number(payload.delay)
+      if (isFinite(requested) && requested >= 0) Model.setTimerState({ armedDelay: requested })
+    }
+    if (payload.mode) {
+      root.runCapture(String(payload.mode))
       return
     }
 
     if (payload.path) {
-      root.currentFile = String(payload.path)
-      root.currentTemporary = false
+      root.setResultFile(String(payload.path), 0, 0, false)
       root.setStage("result")
     } else if (payload.stage) {
       root.setStage(String(payload.stage))
@@ -231,15 +265,6 @@ Item {
 
     root.opened = true
     root.refreshEnvironment()
-
-    if (payload.delay !== undefined && payload.delay !== null) {
-      var requested = Number(payload.delay)
-      if (isFinite(requested) && requested >= 0) root.persistSettings({ delay: requested })
-    }
-    if (payload.mode) {
-      root.runCapture(String(payload.mode))
-      return
-    }
     root.focusCard()
   }
 
@@ -259,7 +284,7 @@ Item {
     if (cropProc.running) cropProc.running = false
     cropWatchdog.stop()
     root.opened = false
-    root.countingDown = false
+    Model.clearCountdown()
     root.busy = false
     root.deleteConfirmOpen = false
     countdownTimer.stop()
@@ -304,6 +329,13 @@ Item {
       }
       keyCatcher.forceActiveFocus()
     }
+  }
+
+  function setResultFile(path, width, height, temporary) {
+    root.currentFile = String(path || "")
+    root.currentWidth = isFinite(Number(width)) && Number(width) > 0 ? Math.round(Number(width)) : 0
+    root.currentHeight = isFinite(Number(height)) && Number(height) > 0 ? Math.round(Number(height)) : 0
+    root.currentTemporary = temporary === true
   }
 
   function setStage(name) {
@@ -396,15 +428,18 @@ Item {
     root.pendingMode = String(mode || "smart")
     root.cursorActive = true
 
-    if (root.settings.delay > 0) {
-      root.countdown = root.settings.delay
-      root.countingDown = true
-      // Only the countdown pill is drawn while counting, so opening here shows
-      // the timer without flashing the card — and it is the only way a
-      // command-driven capture (the bar dropdown) announces the wait at all.
+    var wait = Model.consumeArmedDelay()
+    if (wait > 0) {
+      cardFocusRetry.stop()
+      // By the time a 3s..15s countdown finishes, any dropdown that launched it
+      // has long since faded; skipping settleArea makes the t=0 freeze instant.
+      root.captureFromPopout = false
+      root.settleArea = ""
+      // Only the non-blocking countdown pill is mapped: keyboard focus stays on
+      // the desktop and clicks pass through everywhere outside the pill, so the
+      // user can open menus, hover tooltips or stage windows until t=0 freezes.
       root.opened = true
       countdownTimer.restart()
-      root.focusCard()
       return
     }
     root.beginCapture()
@@ -412,10 +447,10 @@ Item {
 
   function cancelCountdown() {
     countdownTimer.stop()
-    root.countingDown = false
+    Model.clearCountdown()
     root.busy = false
     root.pendingMode = ""
-    root.setStage("menu")
+    root.dismiss()
     root.notify("Capture cancelled")
   }
 
@@ -424,7 +459,7 @@ Item {
   // card ends up baked into the screenshot.
   function beginCapture() {
     root.trace("beginCapture")
-    root.countingDown = false
+    Model.clearCountdown()
     countdownTimer.stop()
     root.opened = false
     graceTimer.restart()
@@ -539,7 +574,7 @@ Item {
     cropWatchdog.stop()
     // The freeze frame is scratch space; a cancelled pick must not leave it on
     // disk (the next freeze clears leftovers anyway, this just keeps it tidy).
-    if (root.freezePath) root.runAction(["/usr/bin/rm", "-f", root.freezePath])
+    if (root.freezePath) Quickshell.execDetached(["/usr/bin/rm", "-f", "--", root.freezePath])
     root.hideSelector()
     root.abortCapture("cancelled")
   }
@@ -579,10 +614,7 @@ Item {
       return
     }
 
-    root.currentFile = result.path
-    root.currentWidth = result.width
-    root.currentHeight = result.height
-    root.currentTemporary = result.temporary === true
+    root.setResultFile(result.path, result.width, result.height, result.temporary === true)
     root.nowMs = Date.now()
     if (root.stage !== "settings") root.refreshShots()
 
@@ -617,7 +649,6 @@ Item {
     }
 
     if (root.settings.showResult) {
-      root.currentFile = result.path
       root.setStage("result")
       root.opened = true
       root.focusCard()
@@ -749,10 +780,11 @@ Item {
     }
     // Without the helper: wl-copy, which is the image alone. A temporary file
     // is removed once the copy has had time to read it.
+    var mime = Model.imageMimeForPath(path)
     var fallback = ["/usr/bin/bash", "-c",
-      "exec /usr/bin/wl-copy --type image/png < \"$1\"", "snapmenu-copy", String(path)]
+      "exec /usr/bin/wl-copy --type \"$2\" < \"$1\"", "snapmenu-copy", String(path), mime]
     if (removeOwnedTemp) root.runAction(fallback, function () { root.removeFile(path, true) })
-    else root.runAction(fallback)
+    else Quickshell.execDetached(fallback)
   }
 
   function copyCurrent() {
@@ -808,7 +840,7 @@ Item {
     root.deletingPath = ""
     if (result.ok) root.claimTempShot(target)
     if (result.ok && root.currentFile === target) {
-      root.currentFile = ""
+      root.setResultFile("", 0, 0, false)
       // The card's subject is gone; an action list pointing at nothing is worse
       // than going back to where the shot was chosen from.
       if (root.stage === "result") root.setStage("menu")
@@ -842,14 +874,14 @@ Item {
   function revealFile(path) {
     if (!path) return
     root.claimTempShot(path)
-    root.runAction(["/usr/bin/bash", "-c",
+    Quickshell.execDetached(["/usr/bin/bash", "-c",
       "if command -v nautilus >/dev/null 2>&1; then exec nautilus --select \"$1\"; fi;"
       + " exec xdg-open \"$(dirname -- \"$1\")\"", "snapmenu-reveal", String(path)])
   }
 
   function revealFolder(path) {
     if (!path) return
-    root.runAction(["/usr/bin/bash", "-c",
+    Quickshell.execDetached(["/usr/bin/bash", "-c",
       "if command -v nautilus >/dev/null 2>&1; then exec nautilus --new-window \"$1\"; fi;"
       + " exec xdg-open \"$1\"", "snapmenu-reveal-dir", String(path)])
   }
@@ -911,7 +943,11 @@ Item {
       return
     }
     if (action === "set-delay") {
-      root.persistSettings({ delay: Number(c.value) })
+      Model.setTimerState({ armedDelay: Number(c.value) })
+      return
+    }
+    if (action === "cancel-capture") {
+      root.cancelCapture()
       return
     }
     if (action === "record") {
@@ -964,7 +1000,7 @@ Item {
     if (action === "capture") root.runCapture(row.mode)
     else if (action === "record") root.startRecording()
     else if (action === "stop-record") root.stopRecording()
-    else if (action === "cycle-delay") root.persistSettings({ delay: Model.nextDelay(root.settings.delay) })
+    else if (action === "cycle-delay") Model.setTimerState({ armedDelay: Model.nextDelay(root.armedDelay) })
     else if (action === "cycle-glaze") root.persistSettings({ glaze: Model.nextGlaze(root.settings.glaze) })
     else if (action === "cycle-card-width") {
       root.persistSettings({ cardWidth: Model.nextCardWidth(root.settings.cardWidth) })
@@ -982,8 +1018,7 @@ Item {
     else if (action === "about") root.setStage("about")
     else if (action === "menu") root.setStage("menu")
     else if (action === "open-shot") {
-      root.currentFile = path
-      root.currentTemporary = false
+      root.setResultFile(path, 0, 0, false)
       root.setStage("result")
     }
     else if (action === "copy") root.copyCurrent()
@@ -1047,10 +1082,7 @@ Item {
   function stepShot(direction) {
     var next = Model.neighbourShot(root.shots, root.currentFile, String(direction || "older"))
     if (!next || next === root.currentFile) return "none"
-    root.currentFile = next
-    root.currentWidth = 0
-    root.currentHeight = 0
-    root.currentTemporary = false
+    root.setResultFile(next, 0, 0, false)
     root.setStage("result")
     root.opened = true
     root.focusCard()
@@ -1106,7 +1138,7 @@ Item {
   }
 
   function footerHint() {
-    if (root.countingDown) return "Esc cancels the self-timer"
+    if (root.countingDown) return "Click pill to cancel"
     if (root.stage === "history") return "Enter open · ←→ browse · C copy · Esc back"
     if (root.stage === "result") return "C copy · ←→ history · Esc close"
     if (root.stage === "settings") return "Enter toggle · Esc back"
@@ -1131,8 +1163,7 @@ Item {
     interval: 1000
     repeat: true
     onTriggered: {
-      root.countdown = root.countdown - 1
-      if (root.countdown <= 0) {
+      if (Model.tickCountdown() <= 0) {
         countdownTimer.stop()
         root.beginCapture()
       }
@@ -1316,10 +1347,7 @@ Item {
         root.notify(Model.reasonMessage(result.reason || "clipboard-failed"))
         return
       }
-      root.currentFile = result.path
-      root.currentWidth = result.width
-      root.currentHeight = result.height
-      root.currentTemporary = false
+      root.setResultFile(result.path, result.width, result.height, false)
       root.nowMs = Date.now()
       root.refreshShots()
       root.setStage("result")
@@ -1428,10 +1456,7 @@ Item {
         if (choice.status === "failed") root.notify("Could not open image chooser")
         return
       }
-      root.currentFile = choice.path
-      root.currentWidth = 0
-      root.currentHeight = 0
-      root.currentTemporary = false
+      root.setResultFile(choice.path, 0, 0, false)
       root.opened = true
       root.setStage("result")
       root.focusCard()
@@ -1556,8 +1581,16 @@ Item {
     color: "transparent"
     WlrLayershell.namespace: "snapmenu"
     WlrLayershell.layer: WlrLayer.Overlay
-    WlrLayershell.keyboardFocus: root.opened ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+    WlrLayershell.keyboardFocus: root.opened && !root.countingDown ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
     exclusionMode: ExclusionMode.Ignore
+    // While counting down, pass every click and hover outside the pill straight
+    // through to the desktop so the user can open menus or hover tooltips before t=0.
+    mask: root.countingDown ? countdownMask : null
+
+    Region {
+      id: countdownMask
+      item: countdownPill
+    }
 
     // The setting, clamped to what fits: the preview fills this width, so the card's
     // size is the size of the shot you are looking at.
@@ -1635,7 +1668,7 @@ Item {
           textFormat: Text.PlainText
           text: countdownPill.pointerOn
             ? (Model.ICON.close + "  Cancel")
-            : "Esc to cancel"
+            : "Click to cancel"
           color: countdownPill.pointerOn ? root.selectedText : root.foreground
           opacity: countdownPill.pointerOn ? 1 : 0.55
           font.family: root.fontFamily
@@ -1684,7 +1717,7 @@ Item {
               // Mapped rather than arithmetic: the grip sits on the card's edge, so
               // the pointer has two offsets between it and the card's parent.
               var here = grip.mapToItem(card.parent, mouse.x, mouse.y)
-              var raw = Model.dragCardWidth(modelData, here.x, card.parent.width / 2, root.width)
+              var raw = Model.dragCardWidth(modelData, here.x, card.parent.width / 2, card.parent.width)
               var snapped = Model.normalizeCardWidth(raw)
               if (snapped !== root.settings.cardWidth) {
                 root.persistSettings({ cardWidth: snapped })
@@ -1767,7 +1800,7 @@ Item {
             root.activateSelected()
             event.accepted = true
           } else if (event.key === Qt.Key_D && root.stage === "menu") {
-            root.persistSettings({ delay: Model.nextDelay(root.settings.delay) })
+            Model.setTimerState({ armedDelay: Model.nextDelay(root.armedDelay) })
             event.accepted = true
           } else if (event.key === Qt.Key_C) {
             if (root.stage === "history" || root.stage === "result") root.copyCurrent()
@@ -2077,8 +2110,6 @@ Item {
   // IPC methods so keybindings can go straight to a capture without opening
   // the menu: omarchy-shell shell call io.github.analytically.snapmenu captureArea ''
   function captureArea(): string {
-    root.opened = true
-    root.setStage("menu")
     root.runCapture("region")
     return "ok"
   }
@@ -2119,7 +2150,8 @@ Item {
       rectCount: root.selectorRects.length,
       screenName: root.selectorScreen ? String(root.selectorScreen.name) : "",
       shotCount: root.shots.length,
-      delay: root.settings.delay,
+      delay: root.armedDelay,
+      countdown: root.countdown,
       showResult: root.settings.showResult,
       optimizing: root.optimizingPath !== "",
       optimizeQueued: root.optimizeQueue.length,
@@ -2169,22 +2201,16 @@ Item {
   }
 
   function captureScreen(): string {
-    root.opened = true
-    root.setStage("menu")
     root.runCapture("fullscreen")
     return "ok"
   }
 
   function captureSmart(): string {
-    root.opened = true
-    root.setStage("menu")
     root.runCapture("smart")
     return "ok"
   }
 
   function capturePrevious(): string {
-    root.opened = true
-    root.setStage("menu")
     root.runCapture("previous")
     return "ok"
   }

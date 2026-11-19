@@ -28,7 +28,7 @@
       "capture",
       "screen capture"
     ],
-    "defaultSection": "right",
+    "defaultSection": "centerEnd",
     "allowMultiple": false,
     "defaults": {
       "copyToClipboard": false,
@@ -37,7 +37,6 @@
       "openAnnotate": false,
       "exportDir": "",
       "optimizeShots": 5,
-      "delay": 0,
       "showCursor": false,
       "confirmDelete": false,
       "glaze": 0.1,
@@ -90,16 +89,6 @@
         "max": 9,
         "step": 1,
         "description": "Re-compress a shot that is already saved, in the background and never in front of the card: 0 (off), 5 (balanced, the default) or 9 (smallest). The capture itself is always written at the level that is fast enough not to be waited on."
-      },
-      {
-        "key": "delay",
-        "type": "integer",
-        "label": "Self-timer (seconds)",
-        "defaultValue": 0,
-        "min": 0,
-        "max": 15,
-        "step": 1,
-        "description": "Seconds to wait before a capture starts: 0 (off, the default), 3, 5, 10 or 15."
       },
       {
         "key": "showCursor",

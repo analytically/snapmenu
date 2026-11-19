@@ -199,14 +199,16 @@ reported_size() { # file fallback_width fallback_height
   if [[ -n $size ]]; then printf '%s' "$size"; else printf '%s %s' "$2" "$3"; fi
 }
 
-# Discarded shots live in their own directory, and nothing prunes it today.
+# Discarded shots live in their own directory; cap how many remain so claimed
+# temporary shots cannot grow the state directory without bound.
 prune_tmp() {
-  local dir
+  local dir record
   dir=$(temp_dir)
   [[ -d $dir ]] || return 0
-  ls -t "$dir"/*.png 2>/dev/null | tail -n +6 | while read -r old; do
-    rm -f -- "$old" 2>/dev/null
-  done
+  while IFS= read -r -d '' record; do
+    rm -f -- "${record#*$'\t'}" 2>/dev/null
+  done < <(find "$dir" -maxdepth 1 -type f ! -name '.*' -printf '%T@\t%p\0' 2>/dev/null \
+    | sort -z -rn | tail -z -n +6)
   return 0
 }
 
@@ -629,6 +631,7 @@ if [[ -n $CROP ]]; then
     exit 0
   fi
 
+  prune_tmp
   dir=$(target_dir)
   mkdir -p "$dir" 2>/dev/null || {
     emit_fail write-failed
@@ -709,6 +712,7 @@ if ((FROM_CLIPBOARD)); then
   ext="${mime#image/}"
   [[ $ext == jpeg ]] && ext=jpg
 
+  prune_tmp
   dir=$(target_dir)
   mkdir -p "$dir" 2>/dev/null || {
     emit_fail write-failed
@@ -723,7 +727,8 @@ if ((FROM_CLIPBOARD)); then
   fi
 
   remember_shot "$file"
-  emit_ok "$file" 0 0 "clipboard" "$TEMP"
+  read -r reported_width reported_height <<<"$(reported_size "$file" 0 0)"
+  emit_ok "$file" "$reported_width" "$reported_height" "clipboard" "$TEMP"
   exit 0
 fi
 

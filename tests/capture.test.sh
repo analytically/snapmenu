@@ -553,6 +553,17 @@ case_temp_shots_do_not_pile_up() {
   done
   left=$(find "$CASE/state/tmp" -name '*.png' 2>/dev/null | wc -l)
   if ((left <= 6)); then pass; else fail "the temp dir keeps growing: $left files"; fi
+
+  new_case "cropped temp shots are pruned too, not only fullscreen ones"
+  printf 'PNG' >"$CASE/state/freeze.png"
+  stub_magick magick
+  for _ in $(seq 1 8); do
+    printf 'PNG' >"$CASE/state/freeze.png"
+    run_capture --crop "10,10 100x80" --freeze-file "$CASE/state/freeze.png" --temp >/dev/null
+    sleep 0.05
+  done
+  left=$(find "$CASE/state/tmp" -maxdepth 1 -type f 2>/dev/null | wc -l)
+  if ((left <= 6)); then pass; else fail "cropped temp shots piled up: $left files"; fi
 }
 
 case_reported_size_is_the_file_size() {
@@ -761,6 +772,14 @@ case_clipboard_imports_an_image() {
   assert_contains "png extension" "$(jq_str "$json" '.path')" "clipboard-"
   assert_contains "extension from mime" "$(jq_str "$json" '.path')" ".png"
   assert_eq "payload copied" "$(cat "$(jq_str "$json" '.path')")" "IMAGEDATA"
+
+  new_case "--from-clipboard reports PNG dimensions from IHDR"
+  printf '%s' "iVBORw0KGgoAAAANSUhEUgAAAAcAAAADAQMAAABlDYeGAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAADUExURQAA/4p40lcAAAAHdElNRQfqCg0LOAYxeKQXAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEwLTEzVDExOjU2OjA2" \
+    | base64 -d >"$FIXTURES/real.png"
+  stub_wl_paste "image/png" "$FIXTURES/real.png"
+  json=$(run_capture --from-clipboard --dir "$CASE/out")
+  assert_eq "clipboard png width" "$(jq_str "$json" '.width')" "7"
+  assert_eq "clipboard png height" "$(jq_str "$json" '.height')" "3"
 }
 
 case_clipboard_prefers_png_and_reports_empty() {

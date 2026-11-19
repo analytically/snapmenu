@@ -22,12 +22,13 @@ const EXPORTS = [
   "DELAY_CHOICES", "localPathFromUrl", "basename", "dirname", "formatBytes", "formatAge",
   "formatDimensions", "shotDetail", "parseRecentShots", "parseCaptureResult", "chooserResult", "parseRects", "parseGeometry",
   "candidateRect", "selectionOrDefault", "legendText", "toggleGlyph", "actionHandsOff", "reasonMessage",
-  "xdgPicturesDir", "boolValue", "normalizeDelay", "normalizeSettings", "entryFromShellConfig", "settingsFromShellConfig",
-  "delayLabel", "nextDelay", "normalizeGlaze", "glazeLabel", "nextGlaze", "GLAZE_CHOICES",
+  "xdgPicturesDir", "boolValue", "normalizeDelay", "normalizeSettings", "BAR_SECTIONS", "entryFromShellConfig", "settingsFromShellConfig",
+  "delayLabel", "nextDelay", "timerState", "setTimerState", "consumeArmedDelay", "tickCountdown", "clearCountdown", "onTimerStateChanged",
+  "menuRowKeepsPopupOpen", "normalizeGlaze", "glazeLabel", "nextGlaze", "GLAZE_CHOICES",
   "normalizeDim", "dimLabel", "nextDim", "DIM_CHOICES", "normalizeDeleteMode", "deleteModeLabel",
   "nextDeleteMode", "DELETE_MODES", "normalizeLevel", "levelLabel", "nextLevel", "shotCountLabel",
-  "deleteVerb", "needsConfirm", "indexOfShot", "neighbourShot", "barIcon", "menuRows",
-  "CLIPBOARD_IMAGE_TYPES", "clipboardHasImage", "OPTIMIZE_CHOICES", "normalizeOptimize",
+  "deleteVerb", "needsConfirm", "indexOfShot", "neighbourShot", "barIcon", "barPressAction", "menuRows",
+  "CLIPBOARD_IMAGE_TYPES", "clipboardHasImage", "imageMimeForPath", "OPTIMIZE_CHOICES", "normalizeOptimize",
   "optimizeLabel", "nextOptimize", "parseOptimizeResult",
   "historyRows", "resultRows", "settingsRows", "aboutRows", "normalizeDrag", "dragRect",
   "dragConstraintLabel", "dragModeFor", "globalGeometry", "clipRectToBounds", "localRects", "rectAt",
@@ -475,13 +476,26 @@ test("deleteVerb describes where the shot went", () => {
   assert.equal(Model.deleteVerb(undefined), "Deleted")
 })
 
-test("shell.json lookups find the bar slot, then plugins[]", () => {
-  const barConfig = JSON.stringify({
-    version: 1,
-    bar: { layout: { left: [], center: [], right: [{ id: Model.PLUGIN_ID, exportDir: "/tmp/shots" }] } }
-  })
-  const entry = Model.entryFromShellConfig(barConfig, Model.PLUGIN_ID)
-  assert.equal(entry.exportDir, "/tmp/shots")
+test("shell.json lookups find every Omarchy bar section, then plugins[]", () => {
+  assert.deepEqual(Model.BAR_SECTIONS,
+    ["left", "centerBegin", "center", "centerEnd", "tray", "right"])
+
+  for (const section of ["left", "centerBegin", "center", "centerEnd", "tray", "right"]) {
+    const barConfig = JSON.stringify({
+      version: 1,
+      bar: { layout: { [section]: [{ id: Model.PLUGIN_ID, exportDir: `/tmp/${section}` }] } }
+    })
+    const entry = Model.entryFromShellConfig(barConfig, Model.PLUGIN_ID)
+    assert.ok(entry, `found in bar.layout.${section}`)
+    assert.equal(entry.exportDir, `/tmp/${section}`)
+    assert.equal(Model.settingsFromShellConfig(barConfig, Model.PLUGIN_ID).exportDir, `/tmp/${section}`)
+
+    const stringConfig = JSON.stringify({
+      bar: { layout: { [section]: [Model.PLUGIN_ID] } }
+    })
+    assert.deepEqual(Model.entryFromShellConfig(stringConfig, Model.PLUGIN_ID),
+      { id: Model.PLUGIN_ID }, `string entry in bar.layout.${section}`)
+  }
 
   const pluginConfig = JSON.stringify({
     version: 1,
@@ -490,18 +504,15 @@ test("shell.json lookups find the bar slot, then plugins[]", () => {
   })
   assert.equal(Model.entryFromShellConfig(pluginConfig, Model.PLUGIN_ID).delay, 5)
 
-  const stringEntry = JSON.stringify({
-    bar: { layout: { left: [], center: [], right: [Model.PLUGIN_ID] } }
-  })
-  assert.deepEqual(Model.entryFromShellConfig(stringEntry, Model.PLUGIN_ID), { id: Model.PLUGIN_ID })
-
-  assert.equal(Model.entryFromShellConfig(barConfig, "someone.else"), null)
+  assert.equal(Model.entryFromShellConfig(pluginConfig, "someone.else"), null)
   assert.equal(Model.entryFromShellConfig("{ not json", Model.PLUGIN_ID), null)
   assert.equal(Model.entryFromShellConfig("", Model.PLUGIN_ID), null)
 })
 
 test("settings fall back to defaults and coerce hand-edited values", () => {
   assert.deepEqual(Model.settingsFromShellConfig("", Model.PLUGIN_ID), Model.DEFAULT_SETTINGS)
+  assert.equal("delay" in Model.DEFAULT_SETTINGS, false,
+    "self-timer is one-shot session state, never persisted in shell.json")
 
   const raw = JSON.stringify({
     bar: { layout: { right: [{ id: Model.PLUGIN_ID, copyToClipboard: "false", saveToDisk: "no", delay: 7 }] } }
@@ -509,7 +520,7 @@ test("settings fall back to defaults and coerce hand-edited values", () => {
   const settings = Model.settingsFromShellConfig(raw, Model.PLUGIN_ID)
   assert.equal(settings.copyToClipboard, false)
   assert.equal(settings.saveToDisk, false)
-  assert.equal(settings.delay, 0) // 7 is not one of the offered steps
+  assert.equal("delay" in settings, false) // legacy delay in shell.json is ignored
   assert.equal(settings.showResult, true) // untouched default
 })
 
@@ -844,6 +855,8 @@ test("the manifest and the model agree about every setting", () => {
   // until someone edits shell.json by hand and gets something the plugin cannot do.
   const manifest = JSON.parse(
     readFileSync(join(here, "..", "manifest.json"), "utf8"))
+  assert.equal(manifest.barWidget.defaultSection, "centerEnd")
+  assert.ok(Model.BAR_SECTIONS.includes(manifest.barWidget.defaultSection))
   const defaults = manifest.barWidget.defaults
   for (const [key, value] of Object.entries(Model.DEFAULT_SETTINGS)) {
     assert.deepEqual(defaults[key], value, "manifest default for " + key)
@@ -855,7 +868,9 @@ test("the manifest and the model agree about every setting", () => {
   }
   // Every numeric step the model offers has to be inside the range the schema
   // advertises, or the settings UI and the card would disagree.
-  const steps = { delay: Model.DELAY_CHOICES, glaze: Model.GLAZE_CHOICES.map((c) => c.value),
+  assert.equal("delay" in defaults, false, "self-timer is not a persistent manifest default")
+  assert.equal(schema.has("delay"), false, "self-timer is not in the persistent settings schema")
+  const steps = { glaze: Model.GLAZE_CHOICES.map((c) => c.value),
     dim: Model.DIM_CHOICES.map((c) => c.value), cardWidth: Model.CARD_WIDTHS.map((c) => c.value),
     optimizeShots: Model.OPTIMIZE_CHOICES.map((c) => c.value) }
   for (const [key, values] of Object.entries(steps)) {
@@ -1030,19 +1045,29 @@ test("the bar icon says what the plugin is doing", () => {
   const idle = Model.barIcon({})
   assert.equal(idle.glyph, Model.ICON.camera)
   assert.equal(idle.tone, "idle")
+  assert.equal(idle.label, "")
   assert.match(idle.tooltip, /screenshot menu/i)
 
-  // A self-timer that is armed shows in the icon itself, and the tooltip says
-  // how long the wait is.
+  // A self-timer armed for the next shot shows in the icon itself, and the tooltip
+  // says how long the wait is.
   const armed = Model.barIcon({ delay: 5 })
   assert.equal(armed.glyph, Model.ICON.cameraTimer)
   assert.equal(armed.tone, "armed")
+  assert.equal(armed.label, "")
   assert.match(armed.tooltip, /5 s/)
+
+  // Counting down: shows the remaining seconds next to the glyph and offers cancel.
+  const counting = Model.barIcon({ delay: 0, countingDown: true, countdown: 4 })
+  assert.equal(counting.glyph, Model.ICON.cameraTimer)
+  assert.equal(counting.tone, "countdown")
+  assert.equal(counting.label, "4s")
+  assert.match(counting.tooltip, /4 s.*cancel/i)
 
   // Recording outranks everything: it is the state with a way out of it.
   const recording = Model.barIcon({ delay: 5, recording: true })
   assert.equal(recording.glyph, Model.ICON.recordDot)
   assert.equal(recording.tone, "recording")
+  assert.equal(recording.label, "")
   assert.match(recording.tooltip, /stop/i)
 
   // A delay the plugin would not honour is not "armed".
@@ -1228,7 +1253,7 @@ test("history, result, settings and about row shapes", () => {
   assert.match(result.find((row) => row.action === "copy").detail, /path/)
   assert.match(result.find((row) => row.action === "annotate").detail, /Omasnap/)
 
-  const settings = Model.settingsRows({ delay: 3, exportDir: "" })
+  const settings = Model.settingsRows({ exportDir: "" })
   // Grouped by what the setting is about, in the order the groups are read: what
   // shapes the capture, what happens to it, and where it goes.
   assert.deepEqual(settings.filter((r) => r.kind === "heading").map((r) => r.label),
@@ -1247,7 +1272,7 @@ test("history, result, settings and about row shapes", () => {
     const next = rest.findIndex((r) => r.kind === "heading" || r.kind === "separator")
     return next === -1 ? rest : rest.slice(0, next)
   }
-  assert.deepEqual(group("Capture").map((r) => r.id), ["delay", "showCursor", "glaze", "dim"])
+  assert.deepEqual(group("Capture").map((r) => r.id), ["showCursor", "glaze", "dim"])
   assert.deepEqual(group("After a capture").map((r) => r.id),
     ["copyToClipboard", "saveToDisk", "showResult", "openAnnotate"])
   assert.match(settings.find((row) => row.id === "openAnnotate").detail, /Omasnap/)
@@ -1259,7 +1284,7 @@ test("history, result, settings and about row shapes", () => {
     ["showCursor", "copyToClipboard", "saveToDisk", "showResult", "openAnnotate",
       "confirmDelete"])
   assert.equal(toggles.every((r) => r.value === true || r.value === false), true)
-  assert.equal(settings.find((r) => r.id === "delay").value, "3 s")
+  assert.equal(settings.find((r) => r.id === "delay"), undefined)
   // Both selection visuals and the delete destination are named steps, not numbers.
   assert.equal(settings.find((r) => r.id === "glaze").value, "Light")
   assert.equal(settings.find((r) => r.id === "dim").value, "Off")
@@ -1383,4 +1408,155 @@ test("navigation skips separators, disabled and info rows", () => {
   assert.equal(Model.nthEnabledIndex(rows, 2), 3)
   assert.equal(Model.nthEnabledIndex(rows, 3), -1)
   assert.equal(Model.nextEnabledIndex([], 0, 1), 0)
+})
+
+test("barPressAction honours the bar icon's click-to-stop promise", () => {
+  assert.equal(typeof Model.barPressAction, "function")
+
+  // Idle or timer-armed left-click toggles the dropdown menu.
+  assert.deepEqual(Model.barPressAction("left", {}), { kind: "toggle" })
+  assert.deepEqual(Model.barPressAction("left", { delay: 5, recording: false }), { kind: "toggle" })
+
+  // While recording, the tooltip promises "click to stop", so left-click stops recording.
+  assert.match(Model.barIcon({ recording: true }).tooltip, /click to stop/i)
+  assert.deepEqual(Model.barPressAction("left", { recording: true }),
+    { kind: "command", payload: { action: "stop-record" } })
+
+  // While counting down, left-click cancels the countdown as promised by the tooltip.
+  assert.match(Model.barIcon({ countingDown: true, countdown: 3 }).tooltip, /click to cancel/i)
+  assert.deepEqual(Model.barPressAction("left", { countingDown: true }),
+    { kind: "command", payload: { action: "cancel-capture" } })
+
+  // Right-click captures an area; middle-click opens history regardless of recording state.
+  assert.deepEqual(Model.barPressAction("right", { recording: true }),
+    { kind: "command", payload: { action: "capture", mode: "region" } })
+  assert.deepEqual(Model.barPressAction("middle", { recording: false }),
+    { kind: "command", payload: { stage: "history" } })
+
+  const barWidget = readFileSync(join(here, "..", "BarWidget.qml"), "utf8")
+  assert.match(barWidget, /Model\.barPressAction\(/,
+    "BarWidget.qml routes mouse buttons through Model.barPressAction")
+})
+
+test("imageMimeForPath identifies every supported image extension", () => {
+  assert.equal(typeof Model.imageMimeForPath, "function")
+  assert.equal(Model.imageMimeForPath("/tmp/shot.png"), "image/png")
+  assert.equal(Model.imageMimeForPath("/tmp/shot.PNG"), "image/png")
+  assert.equal(Model.imageMimeForPath("/tmp/photo.jpg"), "image/jpeg")
+  assert.equal(Model.imageMimeForPath("/tmp/photo.JPEG"), "image/jpeg")
+  assert.equal(Model.imageMimeForPath("/tmp/clip.webp"), "image/webp")
+  assert.equal(Model.imageMimeForPath("/tmp/anim.gif"), "image/gif")
+  assert.equal(Model.imageMimeForPath("/tmp/raw.bmp"), "image/bmp")
+  assert.equal(Model.imageMimeForPath("/tmp/scan.tiff"), "image/tiff")
+  assert.equal(Model.imageMimeForPath("/tmp/scan.tif"), "image/tiff")
+  assert.equal(Model.imageMimeForPath("/tmp/unknown"), "image/png")
+  assert.equal(Model.imageMimeForPath(""), "image/png")
+})
+
+test("history listing includes clipboard/opened image formats and skips hidden staging files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "snapmenu-formats-"))
+  try {
+    for (const name of [
+      "a.png", "b.jpg", "c.JPEG", "d.webp", "e.gif", "f.bmp", "g.tiff",
+      ".a.png.opt.png", "notes.txt"
+    ]) {
+      writeFileSync(join(dir, name), "img")
+    }
+    const stdout = execFileSync("/usr/bin/python3",
+      [join(here, "..", "bin", "snapmenu-list.py"), dir], { encoding: "utf8" })
+    const names = Model.parseRecentShots(stdout, 50).map((s) => s.name).sort()
+    assert.deepEqual(names, ["a.png", "b.jpg", "c.JPEG", "d.webp", "e.gif", "f.bmp", "g.tiff"])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("QML wiring guards: opened state, result dimensions, card drag bounds and detached reveal", () => {
+  const menuPopout = readFileSync(join(here, "..", "MenuPopout.qml"), "utf8")
+  assert.doesNotMatch(menuPopout, /\bif\s*\(\s*root\.open\s*\)/,
+    "MenuPopout.qml must test root.opened, not the root.open function")
+  assert.match(menuPopout, /onHasClipboardImageChanged:\s*if\s*\(\s*root\.opened\s*\)/)
+
+  const snapmenu = readFileSync(join(here, "..", "Snapmenu.qml"), "utf8")
+  assert.doesNotMatch(snapmenu, /dragCardWidth\([^)]*root\.width\)/,
+    "dragCardWidth must clamp to card.parent.width, not the zero-sized root Item")
+  assert.match(snapmenu, /dragCardWidth\([^)]*card\.parent\.width\)/)
+
+  // Every path that sets currentFile goes through setResultFile so width/height/temporary
+  // cannot leak across shots when opening from History or IPC.
+  assert.equal((snapmenu.match(/\broot\.currentFile\s*=[^=]/g) || []).length, 1,
+    "currentFile should only be assigned inside setResultFile")
+  assert.match(snapmenu, /function setResultFile\(/)
+
+  // wl-copy fallback uses the image's MIME type rather than hardcoding image/png.
+  assert.match(snapmenu, /Model\.imageMimeForPath\(/)
+
+  // revealFile and revealFolder detach so a long-lived file manager never blocks actionProc.
+  const revealSection = snapmenu.slice(
+    snapmenu.indexOf("function revealFile("),
+    snapmenu.indexOf("function pickFile(")
+  )
+  assert.doesNotMatch(revealSection, /runAction\(/)
+  assert.match(revealSection, /Quickshell\.execDetached\(/)
+
+  // Self-timer UX invariants:
+  // 1) Clicking Self-Timer in MenuPopout stays open via Model.menuRowKeepsPopupOpen.
+  assert.match(menuPopout, /Model\.menuRowKeepsPopupOpen\(/)
+  // 2) While countingDown, panel yields keyboard focus (WlrKeyboardFocus.None) and limits
+  //    its input mask to countdownPill so the user can open menus/tooltips on the desktop.
+  assert.match(snapmenu, /WlrLayershell\.keyboardFocus:\s*root\.opened\s*&&\s*!root\.countingDown\s*\?\s*WlrKeyboardFocus\.Exclusive\s*:\s*WlrKeyboardFocus\.None/)
+  assert.match(snapmenu, /mask:\s*root\.countingDown\s*\?\s*countdownMask\s*:\s*null/)
+  assert.doesNotMatch(snapmenu, /Esc to cancel/)
+})
+
+test("self-timer is one-shot, synced across surfaces, and keeps the popup open when cycled", () => {
+  assert.equal(typeof Model.timerState, "function")
+  assert.equal(typeof Model.setTimerState, "function")
+  assert.equal(typeof Model.consumeArmedDelay, "function")
+  assert.equal(typeof Model.tickCountdown, "function")
+  assert.equal(typeof Model.clearCountdown, "function")
+  assert.equal(typeof Model.onTimerStateChanged, "function")
+  assert.equal(typeof Model.menuRowKeepsPopupOpen, "function")
+
+  // Cycling Self-Timer in the dropdown must keep the dropdown open so the user can
+  // pick 3s / 5s and then click a capture row; every capture/navigation row closes it.
+  const rows = Model.menuRows({ delay: 0 })
+  const timerRow = rows.find((r) => r.id === "timer")
+  assert.equal(Model.menuRowKeepsPopupOpen(timerRow), true)
+  for (const row of rows.filter((r) => r.id !== "timer" && r.kind !== "separator")) {
+    assert.equal(Model.menuRowKeepsPopupOpen(row), false, row.id)
+  }
+
+  Model.setTimerState({ armedDelay: 0, countingDown: false, countdown: 0 })
+  const events = []
+  const unsubscribe = Model.onTimerStateChanged((next) => events.push(next))
+  try {
+    Model.setTimerState({ armedDelay: 5 })
+    assert.deepEqual(Model.timerState(), { armedDelay: 5, countingDown: false, countdown: 0 })
+    assert.equal(events.length, 1)
+
+    // Starting a capture consumes the one-shot delay immediately so future captures
+    // are back to Off even if this capture is later cancelled.
+    const wait = Model.consumeArmedDelay()
+    assert.equal(wait, 5)
+    assert.deepEqual(Model.timerState(), { armedDelay: 0, countingDown: true, countdown: 5 })
+
+    // Subsequent captures with nothing armed wait 0s and do not enter countingDown.
+    Model.clearCountdown()
+    assert.deepEqual(Model.timerState(), { armedDelay: 0, countingDown: false, countdown: 0 })
+    assert.equal(Model.consumeArmedDelay(), 0)
+    assert.deepEqual(Model.timerState(), { armedDelay: 0, countingDown: false, countdown: 0 })
+
+    // Countdown ticks down to 0 and clears countingDown automatically at 0.
+    Model.setTimerState({ armedDelay: 3 })
+    assert.equal(Model.consumeArmedDelay(), 3)
+    assert.equal(Model.tickCountdown(), 2)
+    assert.deepEqual(Model.timerState(), { armedDelay: 0, countingDown: true, countdown: 2 })
+    assert.equal(Model.tickCountdown(), 1)
+    assert.equal(Model.tickCountdown(), 0)
+    assert.deepEqual(Model.timerState(), { armedDelay: 0, countingDown: false, countdown: 0 })
+  } finally {
+    unsubscribe()
+    Model.setTimerState({ armedDelay: 0, countingDown: false, countdown: 0 })
+  }
 })

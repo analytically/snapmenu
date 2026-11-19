@@ -29,20 +29,31 @@ Item {
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME")
     || (Quickshell.env("HOME") + "/.local/state")) + "/snapmenu"
 
-  readonly property int delay: {
-    var value = settings ? Number(settings.delay) : 0
-    return isFinite(value) && value > 0 ? value : 0
-  }
+  property int delay: Model.timerState().armedDelay
+  property var unsubscribeTimer: null
 
   property bool hasPrevious: false
+  onHasPreviousChanged: if (root.opened) root.rebuildRows(true)
   // Set by the probe below and read when the rows are built, so both surfaces offer
   // Open from Clipboard on the same terms.
   property bool hasClipboardImage: false
-  onHasClipboardImageChanged: if (root.open) root.reload()
+  onHasClipboardImageChanged: if (root.opened) root.reload()
   property bool recording: false
+  onRecordingChanged: if (root.opened) root.rebuildRows(true)
   property var rows: []
   property int selectedIndex: 0
   property string toast: ""
+
+  Component.onCompleted: {
+    root.unsubscribeTimer = Model.onTimerStateChanged(function (next) {
+      root.delay = next.armedDelay
+      root.rebuildRows(true)
+    })
+  }
+  Component.onDestruction: {
+    if (root.unsubscribeTimer) root.unsubscribeTimer()
+    root.unsubscribeTimer = null
+  }
 
   readonly property bool opened: panel.open
   readonly property bool popoutSwitchClosing: panel.popoutSwitchClosing
@@ -74,7 +85,7 @@ Item {
 
   // ---- rows -----------------------------------------------------------------
 
-  function reload() {
+  function rebuildRows(preserveCursor) {
     root.rows = Model.menuRows({
       hasPrevious: root.hasPrevious,
       delay: root.delay,
@@ -83,7 +94,13 @@ Item {
       // No shot count here: the dropdown does not need to walk the export
       // folder to be useful, and the row says so instead of guessing zero.
     })
-    root.selectedIndex = Model.firstEnabledIndex(root.rows)
+    root.selectedIndex = preserveCursor === true
+      ? Model.clampIndex(root.rows, root.selectedIndex)
+      : Model.firstEnabledIndex(root.rows)
+  }
+
+  function reload() {
+    root.rebuildRows(root.opened)
     if (!previousProc.running) previousProc.running = true
     if (!recordProc.running) recordProc.running = true
   }
@@ -96,13 +113,24 @@ Item {
     root.selectedIndex = Model.nextEnabledIndex(root.rows, root.selectedIndex, delta)
   }
 
+  function cycleDelay() {
+    var next = Model.nextDelay(root.delay)
+    Model.setTimerState({ armedDelay: next })
+    root.send({ action: "set-delay", value: next }, true)
+  }
+
   function activate(index) {
     var row = root.rows[index]
     if (!row || !Model.rowSelectable(row)) return
     if (!row.payload) return
-    // A setting change keeps the menu open (the row now shows the new value);
-    // everything else hands over to the overlay and gets out of the way.
-    root.send(row.payload, row.action === "set-delay")
+    var keepOpen = Model.menuRowKeepsPopupOpen(row)
+    if (row.payload.action === "set-delay") {
+      Model.setTimerState({ armedDelay: Number(row.payload.value) })
+    }
+    // Cycling the self-timer keeps the menu open (the row updates in place so
+    // the user can pick a duration and then click a capture mode); everything
+    // else hands over to the overlay and gets out of the way.
+    root.send(row.payload, keepOpen)
   }
 
   // The overlay owns every action, so this only forwards the command. If the
@@ -180,11 +208,17 @@ Item {
     contentWidth: panel.fittedContentWidth(Style.space(370))
     contentHeight: panel.fittedContentHeight(column.implicitHeight)
 
-    onOpenChanged: if (open) { root.reload(); root.refreshClipboard() }
+    onOpenChanged: if (open) { root.selectedIndex = 0; root.reload(); root.refreshClipboard() }
 
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      Keys.onPressed: function (event) {
+        if (event.key === Qt.Key_D) {
+          root.cycleDelay()
+          event.accepted = true
+        }
+      }
       onMoveRequested: function (dx, dy) { if (dy !== 0) root.moveCursor(dy) }
       onActivateRequested: root.activate(root.selectedIndex)
       onReturnRequested: root.activate(root.selectedIndex)

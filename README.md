@@ -63,12 +63,14 @@ o.bind("SUPER + SHIFT + A", "Capture area", "omarchy-shell shell call io.github.
 
 The separate **Area**, **Window** and **Fullscreen** rows skip the other choices.
 **Previous Area** repeats the last selected rectangle and appears only after an area has
-been recorded. **Self-Timer** waits 0, 3, 5, 10 or 15 seconds; `Esc` cancels the
-countdown. **Record Screen** delegates to Omarchy's recorder, and the camera icon
-indicates an active recording.
+been recorded. **Self-Timer** arms a one-shot countdown (3, 5, 10 or 15 seconds) for the
+next capture while keeping the desktop interactive so you can open menus or tooltips
+before the screen freezes at 0 s; click the countdown pill or bar icon to cancel.
+**Record Screen** delegates to Omarchy's recorder, and the camera icon
+indicates an active recording (click it to stop).
 
 **Open…** selects an existing image for the card. **Open from Clipboard** is offered
-only when the clipboard contains an image. **Capture History** lists recent PNGs in the
+only when the clipboard contains an image. **Capture History** lists recent images in the
 current export folder; it is a folder view, not Omasnap's separate recents shelf.
 
 ### Picker keys
@@ -122,7 +124,6 @@ Open **Settings…** from the menu, or edit Snapmenu's entry in
 | `openAnnotate` | `false` | Open every shot in Omasnap instead of showing the card |
 | `exportDir` | `""` | Use a custom export folder; empty follows the defaults above |
 | `optimizeShots` | `5` | Background PNG re-compression: `0`, `5` or `9` |
-| `delay` | `0` | Self-timer in seconds: `0`, `3`, `5`, `10` or `15` |
 | `showCursor` | `false` | Include the pointer |
 | `glaze` / `dim` | `0.1` / `0` | Selection wash / outside darkening |
 | `cardWidth` | `500` | Action-card width, also draggable by its edges |

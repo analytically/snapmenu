@@ -88,10 +88,6 @@ var DEFAULT_SETTINGS = {
   // that, in the background, where it cannot delay anything the user sees. It is the only
   // setting that spends CPU after a shot is taken, so Off is a real choice.
   optimizeShots: 5,
-  // Off by default: a self-timer that is always on puts a wait in front of every
-  // capture. The ring offers 3, 5, 10 and 15 seconds, and the bar icon shows
-  // when one is armed.
-  delay: 0,
   glaze: 0.1,
   dim: 0,
   deleteMode: "trash",
@@ -99,6 +95,74 @@ var DEFAULT_SETTINGS = {
 }
 
 var DELAY_CHOICES = [0, 3, 5, 10, 15]
+
+// Session-only one-shot self-timer state shared across the bar icon, dropdown,
+// and overlay (.pragma library gives one module instance per shell process).
+// Arming a timer applies only to the next capture, then resets to Off.
+var _timerState = { armedDelay: 0, countingDown: false, countdown: 0 }
+var _timerListeners = []
+
+function timerState() {
+  return {
+    armedDelay: _timerState.armedDelay,
+    countingDown: _timerState.countingDown,
+    countdown: _timerState.countdown
+  }
+}
+
+function setTimerState(patch) {
+  var p = patch || {}
+  var next = {
+    armedDelay: "armedDelay" in p ? normalizeDelay(p.armedDelay) : _timerState.armedDelay,
+    countingDown: "countingDown" in p ? p.countingDown === true : _timerState.countingDown,
+    countdown: "countdown" in p ? Math.max(0, Math.round(Number(p.countdown) || 0)) : _timerState.countdown
+  }
+  if (next.armedDelay === _timerState.armedDelay
+    && next.countingDown === _timerState.countingDown
+    && next.countdown === _timerState.countdown) return timerState()
+  _timerState = next
+  var snapshot = timerState()
+  var listeners = _timerListeners.slice()
+  for (var i = 0; i < listeners.length; i++) {
+    try { listeners[i](snapshot) } catch (e) {}
+  }
+  return snapshot
+}
+
+function consumeArmedDelay() {
+  var wait = _timerState.armedDelay
+  if (wait > 0) {
+    setTimerState({ armedDelay: 0, countingDown: true, countdown: wait })
+    return wait
+  }
+  if (_timerState.countingDown || _timerState.countdown !== 0) {
+    setTimerState({ armedDelay: 0, countingDown: false, countdown: 0 })
+  }
+  return 0
+}
+
+function tickCountdown() {
+  var next = Math.max(0, _timerState.countdown - 1)
+  if (next <= 0) {
+    setTimerState({ countingDown: false, countdown: 0 })
+    return 0
+  }
+  setTimerState({ countingDown: true, countdown: next })
+  return next
+}
+
+function clearCountdown() {
+  setTimerState({ countingDown: false, countdown: 0 })
+}
+
+function onTimerStateChanged(fn) {
+  if (typeof fn !== "function") return function () {}
+  _timerListeners.push(fn)
+  return function () {
+    var index = _timerListeners.indexOf(fn)
+    if (index >= 0) _timerListeners.splice(index, 1)
+  }
+}
 
 // How much white is washed over the selection while aiming. It is the only
 // visual the user tunes by eye, so it steps through named levels rather than
@@ -555,13 +619,15 @@ function normalizeSettings(raw) {
   if ("confirmDelete" in raw) out.confirmDelete = boolValue(raw.confirmDelete, out.confirmDelete)
   if ("exportDir" in raw) out.exportDir = String(raw.exportDir || "")
   if ("optimizeShots" in raw) out.optimizeShots = normalizeOptimize(raw.optimizeShots)
-  if ("delay" in raw) out.delay = normalizeDelay(raw.delay)
   if ("glaze" in raw) out.glaze = normalizeGlaze(raw.glaze)
   if ("dim" in raw) out.dim = normalizeDim(raw.dim)
   if ("deleteMode" in raw) out.deleteMode = normalizeDeleteMode(raw.deleteMode)
   if ("cardWidth" in raw) out.cardWidth = normalizeCardWidth(raw.cardWidth)
   return out
 }
+
+// Every section Omarchy's bar layout can place a widget in (matches Util.barSections).
+var BAR_SECTIONS = ["left", "centerBegin", "center", "centerEnd", "tray", "right"]
 
 // Settings live inline on this plugin's shell.json entry: the bar layout slot
 // when the widget is on the bar, otherwise a top-level plugins[] entry. Both
@@ -577,9 +643,8 @@ function entryFromShellConfig(text, pluginId) {
   if (!config || typeof config !== "object") return null
 
   var layout = config.bar && config.bar.layout ? config.bar.layout : null
-  var sections = ["left", "center", "right"]
-  for (var s = 0; s < sections.length; s++) {
-    var list = layout ? layout[sections[s]] : null
+  for (var s = 0; s < BAR_SECTIONS.length; s++) {
+    var list = layout ? layout[BAR_SECTIONS[s]] : null
     if (!Array.isArray(list)) continue
     for (var i = 0; i < list.length; i++) {
       var candidate = list[i]
@@ -822,7 +887,18 @@ function barIcon(state) {
     return {
       glyph: ICON.recordDot,
       tone: "recording",
+      label: "",
       tooltip: "Snapmenu — recording · click to stop"
+    }
+  }
+
+  if (s.countingDown === true) {
+    var remaining = Math.max(0, Math.round(Number(s.countdown) || 0))
+    return {
+      glyph: ICON.cameraTimer,
+      tone: "countdown",
+      label: remaining > 0 ? remaining + "s" : "",
+      tooltip: "Snapmenu — capturing in " + remaining + " s · click to cancel"
     }
   }
 
@@ -831,11 +907,32 @@ function barIcon(state) {
     return {
       glyph: ICON.cameraTimer,
       tone: "armed",
-      tooltip: "Snapmenu — self-timer " + delayLabel(delay) + " · click for the menu"
+      label: "",
+      tooltip: "Snapmenu — self-timer " + delayLabel(delay) + " (next shot) · click for the menu"
     }
   }
 
-  return { glyph: ICON.camera, tone: "idle", tooltip: "Snapmenu — screenshot menu" }
+  return { glyph: ICON.camera, tone: "idle", label: "", tooltip: "Snapmenu — screenshot menu" }
+}
+
+// What clicking the bar button does, kept next to barIcon() so the tooltip's
+// "click to stop" / "click to cancel" promises and the button handler cannot drift.
+function barPressAction(button, state) {
+  var b = String(button || "left")
+  var s = state || {}
+  if (b === "right") return { kind: "command", payload: { action: "capture", mode: "region" } }
+  if (b === "middle") return { kind: "command", payload: { stage: "history" } }
+  if (s.recording === true) return { kind: "command", payload: { action: "stop-record" } }
+  if (s.countingDown === true) return { kind: "command", payload: { action: "cancel-capture" } }
+  return { kind: "toggle" }
+}
+
+// Rows that cycle an option in-place inside the dropdown rather than handing off
+// to a capture or opening a full-screen stage.
+function menuRowKeepsPopupOpen(row) {
+  if (!row || typeof row !== "object") return false
+  if (row.action === "cycle-delay") return true
+  return !!(row.payload && row.payload.action === "set-delay")
 }
 
 // Which actions put a question in front of the user first. Only deletion is
@@ -1000,6 +1097,20 @@ function clipboardHasImage(types) {
   return false
 }
 
+// MIME type for an image on disk, used by the wl-copy fallback when copying
+// an imported clipboard image or a file chosen through Open….
+function imageMimeForPath(path) {
+  var name = basename(path).toLowerCase()
+  var dot = name.lastIndexOf(".")
+  var ext = dot >= 0 ? name.slice(dot + 1) : ""
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg"
+  if (ext === "webp") return "image/webp"
+  if (ext === "gif") return "image/gif"
+  if (ext === "bmp") return "image/bmp"
+  if (ext === "tiff" || ext === "tif") return "image/tiff"
+  return "image/png"
+}
+
 function menuRows(state) {
   var s = state || {}
   var previous = s.hasPrevious === true
@@ -1159,9 +1270,6 @@ function settingsRows(settings, dirs) {
     // Grouped rather than one long list: what shapes the shot, what happens to it
     // afterwards, and where it goes. Headings are labels, not rows to press.
     { kind: "heading", id: "h-capture", label: "Capture" },
-    { kind: "value", id: "delay", icon: ICON.timer, label: "Self-Timer",
-      detail: "Default wait before a capture starts", value: delayLabel(s.delay),
-      action: "cycle-delay" },
     { kind: "toggle", id: "showCursor", icon: ICON.cursor, label: "Show cursor",
       detail: "Draw the pointer into the screenshot", value: s.showCursor,
       action: "toggle-setting", key: "showCursor" },

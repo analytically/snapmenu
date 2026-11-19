@@ -11,6 +11,9 @@ import os
 import sys
 
 
+IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif")
+
+
 def main():
     if len(sys.argv) != 2:
         return 2
@@ -18,7 +21,9 @@ def main():
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
-                if not entry.name.endswith(".png"):
+                if entry.name.startswith("."):
+                    continue
+                if not entry.name.lower().endswith(IMAGE_SUFFIXES):
                     continue
                 try:
                     if not entry.is_file(follow_symlinks=False):

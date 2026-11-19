@@ -54,7 +54,8 @@ use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1
 const SNAPSHOTS_KEPT: usize = 10;
 
 struct Clipboard {
-    png: Vec<u8>,
+    image_mime: &'static str,
+    image: Vec<u8>,
     path: Option<String>,
     uri: String,
     gnome: String,
@@ -64,7 +65,7 @@ struct Clipboard {
 impl Clipboard {
     fn payload(&self, mime: &str) -> Option<&[u8]> {
         match mime {
-            "image/png" => Some(&self.png),
+            m if m == self.image_mime && !self.image.is_empty() => Some(&self.image),
             "text/plain" => self.path.as_ref().map(|path| path.as_bytes()),
             "text/uri-list" => Some(self.uri.as_bytes()),
             "x-special/gnome-copied-files" => Some(self.gnome.as_bytes()),
@@ -115,8 +116,9 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for Clipboard {
         match event {
             DeviceEvent::Finished => state.finished = true,
             // Offers from other clients are of no interest: this process only
-            // serves its own selection. The offer objects they carry still have
-            // to be created, which is what the macro below declares.
+            // serves its own selection. Destroy incoming offer objects so primary
+            // selection traffic while we hold the clipboard does not accumulate IDs.
+            DeviceEvent::DataOffer { id } => id.destroy(),
             _ => {}
         }
     }
@@ -253,6 +255,7 @@ fn run() -> Result<(), String> {
     let source = PathBuf::from(&args[1]);
     let source = source.canonicalize().unwrap_or(source);
     let data = fs::read(&source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let image_mime = detect_image_mime(&source, &data);
 
     // The file representations come from the snapshot; text/plain keeps the
     // real path, unless the shot is temporary and the file is about to go.
@@ -275,7 +278,8 @@ fn run() -> Result<(), String> {
     // failed handshake lost the file, left nothing on the clipboard, and still
     // reported success to the caller.
     let state = Clipboard {
-        png: if path_only { Vec::new() } else { data },
+        image_mime,
+        image: if path_only { Vec::new() } else { data },
         path: if temporary {
             None
         } else {
@@ -286,7 +290,7 @@ fn run() -> Result<(), String> {
         finished: false,
     };
     // A clipboard with nothing on it would be worse than none at all.
-    if state.path.is_none() && state.uri.is_empty() && state.png.is_empty() {
+    if state.path.is_none() && state.uri.is_empty() && state.image.is_empty() {
         return Err("nothing to copy".into());
     }
 
@@ -310,7 +314,7 @@ fn run() -> Result<(), String> {
 
     let source_object = manager.create_data_source(&qh, ());
     if !path_only {
-        source_object.offer("image/png".into());
+        source_object.offer(state.image_mime.into());
     }
     if state.path.is_some() {
         source_object.offer("text/plain".into());
@@ -339,6 +343,41 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn detect_image_mime(path: &Path, data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if data.starts_with(b"BM") {
+        return "image/bmp";
+    }
+    if data.starts_with(b"II*\x00") || data.starts_with(b"MM\x00*") {
+        return "image/tiff";
+    }
+
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("bmp") => "image/bmp",
+        Some("tiff" | "tif") => "image/tiff",
+        _ => "image/png",
+    }
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -346,5 +385,107 @@ fn main() -> ExitCode {
             eprintln!("snapmenu-clipboard: {message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_magic_headers_before_extensions() {
+        assert_eq!(
+            detect_image_mime(Path::new("shot.jpg"), b"\x89PNG\r\n\x1a\nrest"),
+            "image/png"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("shot.png"), b"\xff\xd8\xff\xe0jpeg"),
+            "image/jpeg"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("shot.png"), b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            "image/webp"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("shot.png"), b"GIF89a..."),
+            "image/gif"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("shot.png"), b"BM\x36\x00\x00\x00"),
+            "image/bmp"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("shot.png"), b"II*\x00\x08\x00"),
+            "image/tiff"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("shot.png"), b"MM\x00*\x00\x08"),
+            "image/tiff"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_extension_then_png() {
+        assert_eq!(
+            detect_image_mime(Path::new("photo.jpg"), b"stub"),
+            "image/jpeg"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("photo.JPEG"), b"stub"),
+            "image/jpeg"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("clip.webp"), b"stub"),
+            "image/webp"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("anim.gif"), b"stub"),
+            "image/gif"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("raw.bmp"), b"stub"),
+            "image/bmp"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("scan.tiff"), b"stub"),
+            "image/tiff"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("scan.tif"), b"stub"),
+            "image/tiff"
+        );
+        assert_eq!(
+            detect_image_mime(Path::new("unknown"), b"stub"),
+            "image/png"
+        );
+    }
+
+    #[test]
+    fn file_uri_percent_encodes_spaces_and_unicode() {
+        assert_eq!(
+            file_uri(Path::new("/home/me/My Pictures/shot 1.jpg")),
+            "file:///home/me/My%20Pictures/shot%201.jpg"
+        );
+    }
+
+    #[test]
+    fn payload_serves_detected_image_mime_only() {
+        let clip = Clipboard {
+            image_mime: "image/jpeg",
+            image: b"\xff\xd8\xff\xe0".to_vec(),
+            path: Some("/tmp/photo.jpg".into()),
+            uri: "file:///tmp/photo.jpg\r\n".into(),
+            gnome: "copy\nfile:///tmp/photo.jpg".into(),
+            finished: false,
+        };
+        assert_eq!(
+            clip.payload("image/jpeg"),
+            Some(b"\xff\xd8\xff\xe0".as_slice())
+        );
+        assert_eq!(clip.payload("image/png"), None);
+        assert_eq!(
+            clip.payload("text/plain"),
+            Some(b"/tmp/photo.jpg".as_slice())
+        );
     }
 }
