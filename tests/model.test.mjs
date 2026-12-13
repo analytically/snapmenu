@@ -5,7 +5,7 @@
 // scope, then hand the exports back as an object.
 //
 //   node --test tests/
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
@@ -49,7 +49,7 @@ const Model = new Function(
 test("about-screen version matches the marketplace manifest", () => {
   const manifest = JSON.parse(readFileSync(join(here, "..", "manifest.json"), "utf8"))
   assert.equal(Model.VERSION, manifest.version)
-  assert.equal(Model.VERSION, "0.5.0")
+  assert.equal(Model.VERSION, "0.6.0")
 })
 
 test("plugin identity is a valid, non-reserved id", () => {
@@ -148,6 +148,37 @@ test("history listing cannot forge rows with control characters in filenames", (
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("history listing returns only the newest N, and never an empty claimed file", () => {
+  const dir = mkdtempSync(join(tmpdir(), "snapmenu-history-"))
+  try {
+    for (let i = 0; i < 40; i++) {
+      const file = join(dir, `shot-${String(i).padStart(2, "0")}.png`)
+      writeFileSync(file, "x")
+      utimesSync(file, 1_700_000_000 + i, 1_700_000_000 + i)
+    }
+    // A capture claims its name before grim fills it in.
+    writeFileSync(join(dir, "screenshot-claimed.png"), "")
+    const stdout = execFileSync("/usr/bin/python3",
+      ["-I", join(here, "..", "bin", "snapmenu-list.py"), dir, "24"], { encoding: "utf8" })
+    const lines = stdout.trim().split("\n")
+    assert.equal(lines.length, 24)
+    const shots = Model.parseRecentShots(stdout, 24)
+    assert.equal(shots[0].path, join(dir, "shot-39.png"))
+    assert.ok(!shots.some((shot) => shot.path.endsWith("screenshot-claimed.png")))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("an idle bar icon runs no timer and no process", () => {
+  const barWidget = readFileSync(join(here, "..", "BarWidget.qml"), "utf8")
+  // Every Timer in the widget must be gated on something, never always running.
+  for (const timer of barWidget.match(/Timer\s*\{[^}]*\}/g) || []) {
+    assert.doesNotMatch(timer, /running:\s*true/, `always-on timer in BarWidget.qml: ${timer}`)
+  }
+  assert.match(barWidget, /omarchy-screenrecord-pid/, "the icon follows the recorder's PID file")
 })
 
 test("Copy removes only the pending owned temporary shot", () => {
@@ -1692,6 +1723,35 @@ test("i18n: every code key matches en.json, and all 50 Omarchy locales are compl
   assert.match(snapmenu, /LayoutMirroring\.enabled:\s*I18n\.rightToLeft/)
   assert.match(snapmenu, /Util\.readingKey\(event\)/)
   assert.match(snapmenu, /I18n\.rightToLeft\s*\?\s*Model\.ICON\.chevronRight\s*:\s*Model\.ICON\.chevronLeft/)
+})
+
+test("QML reaches an Omarchy singleton that Qt shadows through the Commons qualifier", () => {
+  // Qt 6.12 (Omarchy 4.6) added a QtQuick type named Color. An unqualified
+  // `Color.accent` then resolves to Qt's type, not Omarchy's theme singleton:
+  // every colour comes back undefined and the dropdown throws on open. Color is
+  // always checked; on a machine with both Qt and Omarchy installed, so is any
+  // other qs.Commons name QtQuick starts exporting.
+  const shadowed = new Set(["Color"])
+  const qtTypes = "/usr/lib/qt6/qml/QtQuick/plugins.qmltypes"
+  const commons = "/usr/share/omarchy/shell/Commons/qmldir"
+  if (existsSync(qtTypes) && existsSync(commons)) {
+    const qt = readFileSync(qtTypes, "utf8")
+    for (const line of readFileSync(commons, "utf8").split("\n")) {
+      const m = line.match(/^(?:singleton\s+)?([A-Z]\w*)\s+\d/)
+      if (m && qt.includes(`"QtQuick/${m[1]} `)) shadowed.add(m[1])
+    }
+  }
+  const qmlFiles = readdirSync(join(here, "..")).filter((f) => f.endsWith(".qml"))
+  for (const qmlFile of qmlFiles) {
+    const code = readFileSync(join(here, "..", qmlFile), "utf8").replace(/^\s*\/\/.*$/gm, "")
+    for (const name of shadowed) {
+      const bare = code.match(new RegExp(`(?<![\\w.])${name}\\.\\w+`))
+      assert.equal(bare, null, `${qmlFile}: ${bare && bare[0]} must be Commons.${bare && bare[0]}`)
+    }
+    if (/\bCommons\.\w/.test(code)) {
+      assert.match(code, /^import qs\.Commons as Commons$/m, `${qmlFile} imports qs.Commons as Commons`)
+    }
+  }
 })
 
 test("Escape dismisses standalone sub-stages and pops nested overlay stages", () => {

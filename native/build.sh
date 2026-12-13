@@ -28,6 +28,6 @@ fi
 # (which may still own the clipboard) is never overwritten in place.
 staged=$(mktemp -d)
 trap 'rm -rf "$staged"' EXIT
-cargo build --release --manifest-path "$CRATE/Cargo.toml" --target-dir "$staged/target" >/dev/null
+cargo build --release --locked --manifest-path "$CRATE/Cargo.toml" --target-dir "$staged/target" >/dev/null
 install -m 0755 "$staged/target/release/snapmenu-clipboard" "$TARGET"
 printf 'built %s\n' "$TARGET"

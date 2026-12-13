@@ -6,7 +6,7 @@
 // (tests/model.test.mjs).
 
 var PLUGIN_ID = "io.github.analytically.snapmenu"
-var VERSION = "0.5.0"
+var VERSION = "0.6.0"
 
 // Every glyph below is verified present in JetBrainsMono Nerd Font, and the
 // ones Omarchy already uses for capture (0xF030, 0xF03D, 0xF0D11, 0xEA74,

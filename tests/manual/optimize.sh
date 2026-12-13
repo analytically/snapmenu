@@ -77,14 +77,17 @@ set_setting exportDir "\"$WORK/shots\""
 sleep 1.5
 
 capture() { # out: "STAGE MS" — milliseconds from the call to the card being up
-  local before after stage
+  local before after stage previous current
+  # The card of the last shot may still be the stage, so "result" alone is not this
+  # shot's card: it is only once the card names a different file.
+  previous=$(state | jq -r '.currentFile // ""')
   before=$(date +%s%N)
   omarchy-shell shell call "$PLUGIN_ID" captureScreen '' >/dev/null 2>&1
   stage=""
-  for _ in $(seq 1 60); do
-    sleep 0.2
-    stage=$(state | jq -r '.stage')
-    [[ $stage == "result" ]] && break
+  for _ in $(seq 1 240); do
+    sleep 0.05
+    read -r stage current < <(state | jq -r '"\(.stage) \(.currentFile // "")"')
+    [[ $stage == "result" && -n $current && $current != "$previous" ]] && break
   done
   after=$(date +%s%N)
   printf '%s %s' "$stage" "$(( (after - before) / 1000000 ))"

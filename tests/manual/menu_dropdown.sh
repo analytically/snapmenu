@@ -11,10 +11,12 @@ set -uo pipefail
 
 PLUGIN_ID="io.github.analytically.snapmenu"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/snapmenu"
+# Frozen frames live in the runtime dir (tmpfs), not under the state dir.
+FREEZE_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}/snapmenu/freeze"
 CASE_DIR=$(mktemp -d)
 CASE_MENU="$CASE_DIR/menu.png"
 CASE_DESKTOP="$CASE_DIR/desktop.png"
-CASE_FRAME="$CASE_DIR/frame.png"
+CASE_FRAME="$CASE_DIR/frame.ppm"
 PASS=0
 FAIL=0
 
@@ -35,6 +37,7 @@ check() { # what actual expected
 
 cleanup() {
   [[ -n ${FAKE_RECORDING_PID:-} ]] && kill "$FAKE_RECORDING_PID" 2>/dev/null
+  [[ -n ${FAKE_PID_FILE:-} ]] && rm -f "$FAKE_PID_FILE"
   omarchy-shell snapmenu.menu close >/dev/null 2>&1
   omarchy-shell shell hide "$PLUGIN_ID" >/dev/null 2>&1
   if [[ -n ${ORIGINAL_DELAY:-} ]]; then
@@ -238,7 +241,7 @@ printf 'a capture started from the menu does not freeze the menu into the frame\
   omarchy-shell $MENU_ALIAS.menu close >/dev/null 2>&1
   omarchy-shell shell call "$PLUGIN_ID" cancelCapture '' >/dev/null 2>&1
   sleep 1.2
-  rm -f "$STATE_DIR"/freeze/freeze-*.png 2>/dev/null
+  rm -f "$FREEZE_DIR"/freeze-* 2>/dev/null
   for _ in $(seq 1 6); do
     omarchy-shell $MENU_ALIAS.menu open >/dev/null 2>&1
     sleep 1.5
@@ -294,7 +297,7 @@ printf 'a capture started from the menu does not freeze the menu into the frame\
     sleep 0.3
   done
   printf '        frame reported: %s\n' "${FRAME:-none}"
-  printf '        state dir listing: %s\n' "$(ls -t "$STATE_DIR"/freeze/ 2>/dev/null | head -3 | tr '\n' ' ')"
+  printf '        state dir listing: %s\n' "$(ls -t "$FREEZE_DIR"/ 2>/dev/null | head -3 | tr '\n' ' ')"
   omarchy-shell shell call "$PLUGIN_ID" cancelCapture '' >/dev/null 2>&1
   omarchy-shell $MENU_ALIAS.menu close >/dev/null 2>&1
   sleep 1.2
@@ -388,9 +391,19 @@ printf 'deleting a shot from the card\n'
       [[ ! -f $SCRATCH ]] && break
     done
     check "X removes it" "$([[ -f $SCRATCH ]] && echo here || echo gone)" "gone"
-    # A shot the plugin is throwing away must not travel through the Trash.
-    check "and it went, not to the Trash" \
-      "$(find ~/.local/share/Trash/files -maxdepth 1 -name 'scratch-shot*' 2>/dev/null | wc -l)" "0"
+    # A shot the user deletes follows the Delete to setting: the Trash by default,
+    # so a mistake is recoverable. (Only a shot the plugin throws away itself, a
+    # Save-off temp shot, always skips the Trash: capture.test.sh covers that.)
+    trashed=$(grep -lxF "Path=$SCRATCH" ~/.local/share/Trash/info/*.trashinfo 2>/dev/null)
+    if [[ $(state | jq -r '.deleteMode') == "permanently" ]]; then
+      check "and it went for good, as Delete to says" "$(printf '%s' "$trashed" | grep -c .)" "0"
+    else
+      check "and it went to the Trash, as Delete to says" "$(printf '%s' "$trashed" | grep -c .)" "1"
+    fi
+    # Leave the user's Trash as it was.
+    for info in $trashed; do
+      rm -f "$info" "$HOME/.local/share/Trash/files/$(basename "$info" .trashinfo)"
+    done
   fi
 
 printf 'the bar icon reflects the state\n'
@@ -418,10 +431,16 @@ check "an armed self-timer shows in the icon" "$TONE" "armed"
 check "and the tooltip says how long" \
   "$(icon | jq -r '.tooltip | test("5 s")')" "true"
 
-# A recording is detected from the outside, like the screen-recording indicator
-# does it: a process that looks like gpu-screen-recorder.
+# A recording is detected the way Omarchy's recorder announces one: it writes its
+# PID file when it starts and removes it when it stops, and the process looks like
+# gpu-screen-recorder. A real recording's PID file is never touched.
+REC_PID_FILE="${XDG_RUNTIME_DIR:-/run/user/$UID}/omarchy-screenrecord-pid"
 bash -c 'exec -a gpu-screen-recorder sleep 25' &
 FAKE_RECORDING_PID=$!
+if [[ ! -e $REC_PID_FILE ]]; then
+  printf '%s\n' "$FAKE_RECORDING_PID" >"$REC_PID_FILE"
+  FAKE_PID_FILE="$REC_PID_FILE"
+fi
 for _ in $(seq 1 25); do
   TONE=$(icon | jq -r '.tone')
   [[ $TONE == "recording" ]] && break
@@ -430,6 +449,8 @@ done
 check "a running recording outranks the timer" "$TONE" "recording"
 kill "$FAKE_RECORDING_PID" 2>/dev/null
 FAKE_RECORDING_PID=""
+[[ -n ${FAKE_PID_FILE:-} ]] && rm -f "$FAKE_PID_FILE"
+FAKE_PID_FILE=""
 for _ in $(seq 1 25); do
   TONE=$(icon | jq -r '.tone')
   [[ $TONE == "armed" ]] && break

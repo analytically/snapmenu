@@ -1,7 +1,7 @@
 #!/bin/bash
 # snapmenu-capture.sh — take one screenshot and report it as a single JSON line.
 #
-#   snapmenu-capture.sh --freeze [--tmp]            freeze one monitor to a PNG
+#   snapmenu-capture.sh --freeze [--tmp]            freeze one monitor to a frame file
 #   snapmenu-capture.sh --crop "X,Y WxH"            crop the on-screen frozen frame
 #   snapmenu-capture.sh --rects                     window/monitor rects for snapping
 #   snapmenu-capture.sh --mode fullscreen|previous  direct captures
@@ -34,12 +34,6 @@ OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
 # The SNAPMENU_* overrides exist for tests (see tests/capture.test.sh), which
 # point them at stubs; nothing in normal use sets them.
 GRIM="${SNAPMENU_GRIM:-/usr/bin/grim}"
-# PNG compression level for the freeze frame. Measured on a 2880x1800 display, grim
-# spends 0.22s at the default level (6), 0.12s at level 1 and 0.06s at level 0 — and a
-# less-compressed PNG also decodes faster, which is the other end of the same wait.
-# Level 1 is the balance: 60ms slower than none, for 1.4MB instead of 15MB written and
-# read on every capture. Pixels are identical at any level.
-PNG_LEVEL="${SNAPMENU_PNG_LEVEL:-1}"
 HYPRCTL="${SNAPMENU_HYPRCTL:-/usr/bin/hyprctl}"
 WL_PASTE="${SNAPMENU_WL_PASTE:-/usr/bin/wl-paste}"
 TIMEOUT_BIN="${SNAPMENU_TIMEOUT:-/usr/bin/timeout}"
@@ -51,6 +45,9 @@ CLIPBOARD_MAX_BYTES="${SNAPMENU_CLIPBOARD_MAX_BYTES:-52428800}"
 CLIPBOARD_TIMEOUT="${SNAPMENU_CLIPBOARD_TIMEOUT:-5}"
 [[ $CLIPBOARD_TIMEOUT =~ ^[0-9]+$ ]] && ((CLIPBOARD_TIMEOUT > 0)) || CLIPBOARD_TIMEOUT=5
 CLIPBOARD_TMP=""
+# The output file this run claimed and has not yet reported: removed if the run ends
+# early (a deadline, a signal), so an interrupted capture leaves no empty shot behind.
+CLAIMED=""
 MAGICK="${SNAPMENU_MAGICK:-/usr/bin/magick}"
 VIPS="${SNAPMENU_VIPS:-/usr/bin/vips}"
 CONVERT="${SNAPMENU_CONVERT:-/usr/bin/convert}"
@@ -61,7 +58,19 @@ RM="${SNAPMENU_RM:-/usr/bin/rm}"
 # Scratch space (freeze frames, last region, last shot). Overridable so a test
 # never touches the real one.
 STATE_DIR="${SNAPMENU_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/snapmenu}"
-FREEZE_DIR="$STATE_DIR/freeze"
+# The frozen frame is a full-resolution copy of the screen that lives for one
+# selection, so it is written uncompressed (PPM) to the runtime directory: tmpfs,
+# owner-only and gone at logout, so screen content never reaches the disk for it.
+# Measured on a 2880x1800 display, grim takes 40ms for the PPM against 100ms for a
+# level-1 PNG, and vips crops it in 35ms against 55ms: about 80ms off every area,
+# window and smart capture. The 15MB it holds is deleted on crop or cancel.
+if [[ -n ${SNAPMENU_FREEZE_DIR:-} ]]; then
+  FREEZE_DIR="$SNAPMENU_FREEZE_DIR"
+elif [[ -n ${XDG_RUNTIME_DIR:-} && -d $XDG_RUNTIME_DIR && -O $XDG_RUNTIME_DIR ]]; then
+  FREEZE_DIR="$XDG_RUNTIME_DIR/snapmenu/freeze"
+else
+  FREEZE_DIR="$STATE_DIR/freeze"
+fi
 LAST_REGION="$STATE_DIR/last-region"
 LAST_SHOT="$STATE_DIR/last-shot"
 
@@ -81,6 +90,7 @@ SETTLE_AREA=""
 MONITOR_ORIGIN="0,0"
 WANT_CURSOR=0
 SCALE=""
+PNG_LEVEL=""
 
 while (($# > 0)); do
   case "$1" in
@@ -114,9 +124,16 @@ while (($# > 0)); do
     OPTIMIZE="${2:-}"
     shift 2
     ;;
+  --png-level)
+    # The zlib level the shot itself is written at. The overlay passes 1 when the
+    # background re-compress is on: that pass shrinks the file later, so nobody
+    # waits on compression now (~120ms of a crop at level 6, ~45ms at level 1).
+    # Without it every tool writes its own default.
+    PNG_LEVEL="${2:-}"
+    shift 2
+    ;;
   --level)
-    # The zlib level the re-compress uses. PNG_LEVEL is a different setting: that is the
-    # one grim writes at, and it stays fast on purpose.
+    # The zlib level the re-compress uses.
     OPT_LEVEL="${2:-5}"
     shift 2
     ;;
@@ -182,6 +199,7 @@ while (($# > 0)); do
 done
 
 emit_ok() { # path width height mode temporary source
+  CLAIMED=""
   jq -cn --arg p "$1" --argjson w "${2:-0}" --argjson h "${3:-0}" --arg m "$4" \
     --argjson t "${5:-0}" --arg s "${6:-}" \
     '{ok:true,path:$p,width:$w,height:$h,mode:$m,temporary:($t==1),source:$s}'
@@ -200,6 +218,21 @@ png_size() { # file -> "W H", nothing when it is not a PNG
   height=$(( $5 * 16777216 + $6 * 65536 + $7 * 256 + $8 ))
   ((width > 0 && height > 0)) || return 0
   printf '%s %s' "$width" "$height"
+}
+
+# True when the file starts with the signature of the image type it claims to be.
+image_magic_ok() { # mime file
+  local head
+  head=$(od -An -tx1 -N12 -- "$2" 2>/dev/null | tr -d ' \n') || return 1
+  case "$1" in
+  image/png) [[ $head == 89504e470d0a1a0a* ]] ;;
+  image/jpeg) [[ $head == ffd8ff* ]] ;;
+  image/webp) [[ $head == 52494646????????57454250 ]] ;;
+  image/gif) [[ $head == 474946383[79]61* ]] ;;
+  image/bmp) [[ $head == 424d* ]] ;;
+  image/tiff) [[ $head == 49492a00* || $head == 4d4d002a* ]] ;;
+  *) return 1 ;;
+  esac
 }
 
 reported_size() { # file fallback_width fallback_height
@@ -222,6 +255,25 @@ prune_tmp() {
 }
 
 emit_fail() { jq -cn --arg r "$1" '{ok:false,reason:$r}'; }
+
+# Every external tool runs under a deadline: a compositor that stops answering, a
+# hung grim or a cropper stuck on a corrupt frame must end this process, never
+# leave the shell's UI waiting on it. timeout sends TERM, then KILL a second later.
+bounded() { # seconds command...
+  local seconds="$1"
+  shift
+  if [[ -x $TIMEOUT_BIN ]]; then
+    "$TIMEOUT_BIN" --kill-after=1 "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Geometry arrives on the command line and from the last-region file, and its
+# numbers reach bash arithmetic, which evaluates expressions (array subscripts
+# included, so a crafted value could run a command). Only plain integers pass.
+geometry_ok() { [[ $1 =~ ^-?[0-9]{1,6},-?[0-9]{1,6}\ [0-9]{1,6}x[0-9]{1,6}$ ]]; }
+point_ok() { [[ $1 =~ ^-?[0-9]{1,6},-?[0-9]{1,6}$ ]]; }
 
 # The optimize pass reports the sizes it worked with, so the caller can say what it saved
 # and correct the size it is showing.
@@ -285,10 +337,16 @@ target_dir() {
   fi
 }
 
+# Claims a free name by creating it empty with O_EXCL (noclobber), so two captures in
+# the same second can never be handed the same file, and a failure path that removes
+# "$file" only ever removes the one this run created. The writer then fills it in.
 unique_path() { # dir base ext
   local dir="$1" base="$2" ext="$3" candidate counter=1
   candidate="$dir/$base.$ext"
-  while [[ -e $candidate ]]; do
+  until (set -C && : >"$candidate") 2>/dev/null; do
+    # Not a name clash (an unwritable folder, say): give up rather than spin.
+    [[ -e $candidate || -L $candidate ]] || return 1
+    ((counter <= 999)) || return 1
     candidate="$dir/$base-$counter.$ext"
     counter=$((counter + 1))
   done
@@ -317,9 +375,15 @@ geom_size() {
 
 # "X,Y WxH" -> "X Y"
 geom_origin() {
-  local geometry="$1" origin
+  local geometry="$1" origin x y
   origin="${geometry%% *}"
-  printf '%s %s' "${origin%%,*}" "${origin#*,}"
+  x="${origin%%,*}"
+  y="${origin#*,}"
+  [[ $x =~ ^-?[0-9]+$ && $y =~ ^-?[0-9]+$ ]] || {
+    x=0
+    y=0
+  }
+  printf '%s %s' "$x" "$y"
 }
 
 scale_px() { # logical_pixels
@@ -342,7 +406,7 @@ JQ_MONITORS='
 '
 
 focused_monitor_json() {
-  "$HYPRCTL" monitors -j 2>/dev/null | jq -c "$JQ_MONITORS"' .[] | select(.focused == true) | as_rect("monitor")'
+  bounded 3 "$HYPRCTL" monitors -j 2>/dev/null | jq -c "$JQ_MONITORS"' .[] | select(.focused == true) | as_rect("monitor")'
 }
 
 output_scale() {
@@ -351,7 +415,7 @@ output_scale() {
     return
   fi
   local value
-  value=$("$HYPRCTL" monitors -j 2>/dev/null | jq -r '.[] | select(.focused == true) | .scale' 2>/dev/null)
+  value=$(bounded 3 "$HYPRCTL" monitors -j 2>/dev/null | jq -r '.[] | select(.focused == true) | .scale' 2>/dev/null)
   [[ -n $value ]] || value=1
   printf '%s' "$value"
 }
@@ -381,17 +445,27 @@ crop_freeze_file() { # freeze_file out_file "X,Y WxH" width height
   # libvips first: it writes the identical pixels in about half the time ImageMagick
   # takes (70ms against 130ms for a 1280x960 crop of a 2880x1800 frame), so a
   # drag-to-card round trip is that much shorter. The rest are the fallbacks.
+  # Each tool's way of saying the PNG level; nothing when none was asked for.
+  local vips_out="$out" level_args=() ffmpeg_level=()
+  if [[ -n $PNG_LEVEL ]]; then
+    vips_out="$out[compression=$PNG_LEVEL]"
+    level_args=(-define "png:compression-level=$PNG_LEVEL")
+    ffmpeg_level=(-compression_level "$PNG_LEVEL")
+  fi
   if [[ -x $VIPS ]]; then
-    "$VIPS" crop "$source" "$out" "$pixel_x" "$pixel_y" "$pixel_width" "$pixel_height" 2>/dev/null
+    # Sequential access: the crop reads the frame top to bottom once, so vips can
+    # stream it instead of mapping the whole of it first.
+    bounded 15 "$VIPS" crop "$source[access=sequential]" "$vips_out" \
+      "$pixel_x" "$pixel_y" "$pixel_width" "$pixel_height" 2>/dev/null
   elif [[ -x $MAGICK ]]; then
-    "$MAGICK" "$source" -crop "${pixel_width}x${pixel_height}+${pixel_x}+${pixel_y}" \
-      +repage "$out" 2>/dev/null
+    bounded 15 "$MAGICK" -define filename:literal=true "$source" -crop "${pixel_width}x${pixel_height}+${pixel_x}+${pixel_y}" \
+      +repage "${level_args[@]}" "$out" 2>/dev/null
   elif [[ -x $CONVERT ]]; then
-    "$CONVERT" "$source" -crop "${pixel_width}x${pixel_height}+${pixel_x}+${pixel_y}" \
-      +repage "$out" 2>/dev/null
+    bounded 15 "$CONVERT" -define filename:literal=true "$source" -crop "${pixel_width}x${pixel_height}+${pixel_x}+${pixel_y}" \
+      +repage "${level_args[@]}" "$out" 2>/dev/null
   elif [[ -x $FFMPEG ]]; then
-    "$FFMPEG" -v error -y -i "$source" -vf "crop=${pixel_width}:${pixel_height}:${pixel_x}:${pixel_y}" \
-      "$out" 2>/dev/null
+    bounded 15 "$FFMPEG" -v error -y -i "$source" -vf "crop=${pixel_width}:${pixel_height}:${pixel_x}:${pixel_y}" \
+      "${ffmpeg_level[@]}" "$out" 2>/dev/null
   else
     return 1
   fi
@@ -410,7 +484,7 @@ wait_for_layer_gone() { # namespace [timeout_ms]
   #   Layer <id>: xywh: …, namespace: snapmenu, pid: 1234
   # so the namespace is followed by a comma, not the end of the line.
   while ((waited < timeout_ms)); do
-    if ! "$HYPRCTL" layers 2>/dev/null | grep -qE "namespace: ${namespace}(,|\$)"; then
+    if ! bounded 3 "$HYPRCTL" layers 2>/dev/null | grep -qE "namespace: ${namespace}(,|\$)"; then
       return 0
     fi
     sleep 0.02
@@ -423,9 +497,9 @@ freeze_to_file() { # path [output]
   local path="$1" output="${2:-}"
   mkdir -p "$(dirname -- "$path")" 2>/dev/null || return 1
   if [[ -n $output ]]; then
-    "$GRIM" -l "$PNG_LEVEL" -o "$output" "$path" 2>/dev/null || return 1
+    bounded 5 "$GRIM" -t ppm -o "$output" "$path" 2>/dev/null || return 1
   else
-    "$GRIM" -l "$PNG_LEVEL" "$path" 2>/dev/null || return 1
+    bounded 5 "$GRIM" -t ppm "$path" 2>/dev/null || return 1
   fi
   [[ -s $path ]]
 }
@@ -452,12 +526,12 @@ apply_cursors() { # 1 = software (pointer in the frame), 0 = hardware (pointer o
   local wanted="$1"
   [[ -x $HYPRCTL ]] || return 0
   if ((CURSORS_CHANGED == 0)); then
-    ORIGINAL_CURSORS=$("$HYPRCTL" getoption cursor:no_hardware_cursors -j 2>/dev/null | jq '.int // empty' 2>/dev/null)
-    [[ -n $ORIGINAL_CURSORS ]] || return 0
+    ORIGINAL_CURSORS=$(bounded 3 "$HYPRCTL" getoption cursor:no_hardware_cursors -j 2>/dev/null | jq '.int // empty' 2>/dev/null)
+    [[ $ORIGINAL_CURSORS =~ ^-?[0-9]+$ ]] || return 0
     CURSORS_CHANGED=1
   fi
-  "$HYPRCTL" eval "hl.config({ cursor = { no_hardware_cursors = $wanted } })" >/dev/null 2>&1 ||
-    "$HYPRCTL" keyword cursor:no_hardware_cursors "$wanted" >/dev/null 2>&1
+  bounded 3 "$HYPRCTL" eval "hl.config({ cursor = { no_hardware_cursors = $wanted } })" >/dev/null 2>&1 ||
+    bounded 3 "$HYPRCTL" keyword cursor:no_hardware_cursors "$wanted" >/dev/null 2>&1
 }
 
 cursors_for_capture() {
@@ -472,15 +546,31 @@ cursors_for_crop() { apply_cursors 0; }
 
 restore_cursors() {
   ((CURSORS_CHANGED)) || return 0
-  "$HYPRCTL" eval "hl.config({ cursor = { no_hardware_cursors = $ORIGINAL_CURSORS } })" >/dev/null 2>&1 ||
-    "$HYPRCTL" keyword cursor:no_hardware_cursors "$ORIGINAL_CURSORS" >/dev/null 2>&1
+  bounded 3 "$HYPRCTL" eval "hl.config({ cursor = { no_hardware_cursors = $ORIGINAL_CURSORS } })" >/dev/null 2>&1 ||
+    bounded 3 "$HYPRCTL" keyword cursor:no_hardware_cursors "$ORIGINAL_CURSORS" >/dev/null 2>&1
   CURSORS_CHANGED=0
 }
 cleanup_on_exit() {
   [[ -n $CLIPBOARD_TMP ]] && rm -f -- "$CLIPBOARD_TMP" 2>/dev/null
+  [[ -n $CLAIMED ]] && rm -f -- "$CLAIMED" 2>/dev/null
   restore_cursors
 }
 trap cleanup_on_exit EXIT
+# Without these, a TERM from the shell's watchdog would kill bash outright and skip
+# the EXIT trap: the cursor setting and a claimed file would be left behind.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
+
+# Refuse malformed geometry up front, before any of it reaches arithmetic or a tool.
+if { [[ -n $CROP ]] && ! geometry_ok "$CROP"; } \
+  || { [[ -n $SETTLE_AREA ]] && ! geometry_ok "$SETTLE_AREA"; } \
+  || ! point_ok "$MONITOR_ORIGIN" \
+  || { [[ -n $SCALE ]] && ! [[ $SCALE =~ ^[0-9]{1,3}(\.[0-9]{1,6})?$ ]]; } \
+  || { [[ -n $PNG_LEVEL ]] && ! [[ $PNG_LEVEL =~ ^[0-9]$ ]]; }; then
+  emit_fail bad-geometry
+  exit 0
+fi
 
 # --------------------------------------------------------------- animations
 
@@ -496,9 +586,9 @@ if ((WANT_NO_ANIM)); then
     # Hyprland 0.56 and later read their config as Lua, where the legacy
     # `keyword layerrule …` form is refused; the Lua call is the supported way
     # to add a rule at runtime.
-    if [[ $("$HYPRCTL" eval 'hl.layer_rule({ match = { namespace = "^snapmenu$" }, no_anim = true, animation = "none" })' 2>&1) == "ok" ]]; then
+    if [[ $(bounded 3 "$HYPRCTL" eval 'hl.layer_rule({ match = { namespace = "^snapmenu$" }, no_anim = true, animation = "none" })' 2>&1) == "ok" ]]; then
       applied=true
-    elif "$HYPRCTL" keyword layerrule "noanim,snapmenu" >/dev/null 2>&1; then
+    elif bounded 3 "$HYPRCTL" keyword layerrule "noanim,snapmenu" >/dev/null 2>&1; then
       applied=true
     fi
   fi
@@ -517,7 +607,7 @@ settle_area() { # "X,Y WxH"
   local geometry="$1" prev="" now="" waited=0
   [[ -n $geometry ]] || return 0
   while ((waited < 400)); do
-    now=$("$GRIM" -g "$geometry" - 2>/dev/null | md5sum | cut -d' ' -f1)
+    now=$(bounded 2 "$GRIM" -g "$geometry" - 2>/dev/null | md5sum | cut -d' ' -f1)
     if [[ -n $prev && $now == "$prev" ]]; then
       return 0
     fi
@@ -543,8 +633,8 @@ if ((WANT_RECTS)); then
     jq -cn '{ok:true,rects:[]}'
     exit 0
   fi
-  workspace=$("$HYPRCTL" monitors -j 2>/dev/null | jq -r '.[] | select(.focused == true) | .activeWorkspace.id')
-  windows=$("$HYPRCTL" clients -j 2>/dev/null | jq -c --argjson ws "${workspace:-0}" \
+  workspace=$(bounded 3 "$HYPRCTL" monitors -j 2>/dev/null | jq -r '.[] | select(.focused == true) | .activeWorkspace.id')
+  windows=$(bounded 3 "$HYPRCTL" clients -j 2>/dev/null | jq -c --argjson ws "${workspace:-0}" \
     '[.[] | select(.hidden != true and .workspace.id == $ws) | {kind: "window", label: (if (.title // "") != "" then .title else (.class // "") end), x: .at[0], y: .at[1], width: .size[0], height: .size[1]}] | unique')
   jq -cn --argjson monitor "$monitor" --argjson windows "${windows:-[]}" \
     '{ok:true,monitor:$monitor,rects:([$monitor] + $windows)}'
@@ -589,8 +679,9 @@ if ((WANT_FREEZE)); then
     emit_fail write-failed
     exit 0
   }
-  rm -f "$FREEZE_DIR"/freeze-*.png 2>/dev/null
-  file="$FREEZE_DIR/freeze-$(stamp).png"
+  # Frames from before 0.6 were PNGs under the state directory, on disk.
+  rm -f "$FREEZE_DIR"/freeze-*.ppm "$FREEZE_DIR"/freeze-*.png "$STATE_DIR"/freeze/freeze-*.png 2>/dev/null
+  file="$FREEZE_DIR/freeze-$(stamp).ppm"
   if ! freeze_to_file "$file" "$output"; then
     emit_fail freeze-failed
     exit 0
@@ -618,7 +709,7 @@ if [[ -n $DELETE ]]; then
   fi
 
   if ((PERMANENT == 0)); then
-    if [[ -x $GIO ]] && "$GIO" trash -- "$DELETE" 2>/dev/null; then
+    if [[ -x $GIO ]] && bounded 10 "$GIO" trash -- "$DELETE" 2>/dev/null; then
       jq -cn --arg p "$DELETE" '{ok:true,path:$p,mode:"trash"}'
     else
       emit_fail delete-failed
@@ -650,7 +741,11 @@ if [[ -n $CROP ]]; then
     emit_fail write-failed
     exit 0
   }
-  file=$(unique_path "$dir" "screenshot-$(stamp)" "png")
+  file=$(unique_path "$dir" "screenshot-$(stamp)" "png") || {
+    emit_fail write-failed
+    exit 0
+  }
+  CLAIMED="$file"
 
   # grim captures the composited output: the overlay is showing the frozen frame
   # and nothing of its own chrome is inside the selection, so this is a crop of
@@ -676,7 +771,7 @@ if [[ -n $CROP ]]; then
     # Read off the composited screen: slower, and only exact because the picker hides
     # its chrome first. The caller is told, so it can say so if it matters.
     crop_source="screen"
-    if ! "$GRIM" -g "$CROP" "$file" 2>/dev/null || [[ ! -s $file ]]; then
+    if ! bounded 5 "$GRIM" ${PNG_LEVEL:+-l "$PNG_LEVEL"} -g "$CROP" "$file" 2>/dev/null || [[ ! -s $file ]]; then
       rm -f "$file"
       emit_fail grim-failed
       exit 0
@@ -688,7 +783,9 @@ if [[ -n $CROP ]]; then
   # SNAPMENU_KEEP_FREEZE is a debugging hook: it keeps the frame the crop came from
   # so the two can be compared by hand. The live identity suite copies the frame
   # itself while the picker waits, and does not need it.
-  if [[ -n $FREEZE_FILE && -z ${SNAPMENU_KEEP_FREEZE:-} ]]; then
+  # Only a frame this helper wrote: --freeze-file is a path from the command line, and
+  # deleting whatever it names is not this helper's business.
+  if [[ $FREEZE_FILE == "$FREEZE_DIR"/freeze-* && -z ${SNAPMENU_KEEP_FREEZE:-} ]]; then
     rm -f "$FREEZE_FILE" 2>/dev/null
   fi
   remember_shot "$file"
@@ -708,7 +805,9 @@ if ((FROM_CLIPBOARD)); then
     exit 0
   }
 
-  types=$("$TIMEOUT_BIN" --kill-after=1 "$CLIPBOARD_TIMEOUT" \
+  # Listing the types is a few bytes: it gets two seconds, so the listing and the
+  # transfer together stay inside the shell's own watchdog for the import.
+  types=$("$TIMEOUT_BIN" --kill-after=1 2 \
     "$WL_PASTE" --list-types 2>/dev/null | /usr/bin/head -c 65536 || true)
   mime=""
   for candidate in image/png image/jpeg image/webp image/gif image/bmp image/tiff; do
@@ -732,7 +831,11 @@ if ((FROM_CLIPBOARD)); then
     emit_fail write-failed
     exit 0
   }
-  file=$(unique_path "$dir" "clipboard-$(stamp)" "$ext")
+  file=$(unique_path "$dir" "clipboard-$(stamp)" "$ext") || {
+    emit_fail write-failed
+    exit 0
+  }
+  CLAIMED="$file"
   CLIPBOARD_TMP="$(dirname -- "$file")/.$(basename -- "$file").part"
 
   "$TIMEOUT_BIN" --kill-after=1 "$CLIPBOARD_TIMEOUT" \
@@ -757,7 +860,10 @@ if ((FROM_CLIPBOARD)); then
     exit 0
   fi
 
+  # The bytes must be the image the clipboard owner said they were: anything else
+  # would be saved under an image name and handed to the shell's image decoder.
   if ((paste_rc[0] != 0 || paste_rc[1] != 0 || size == 0)) \
+    || ! image_magic_ok "$mime" "$CLIPBOARD_TMP" \
     || ! mv -f -- "$CLIPBOARD_TMP" "$file" 2>/dev/null; then
     rm -f -- "$CLIPBOARD_TMP" "$file"
     CLIPBOARD_TMP=""
@@ -789,6 +895,9 @@ if [[ -n $OPTIMIZE ]]; then
   fi
   before=$(stat -c '%s' -- "$file" 2>/dev/null) || before=0
   [[ $before =~ ^[0-9]+$ ]] || before=0
+  # Size, change time and inode: if any of these moves while the pass runs, the user
+  # (or an editor) wrote the file in the meantime, and that version wins.
+  identity=$(stat -c '%s %Z %i' -- "$file" 2>/dev/null)
 
   # Without ImageMagick the shot is simply left the way the capture wrote it.
   if [[ ! -x $MAGICK ]]; then
@@ -800,7 +909,8 @@ if [[ -n $OPTIMIZE ]]; then
   # folder, and no glob matches this name.
   tmp="$(dirname -- "$file")/.$(basename -- "$file").opt.png"
   level="${OPT_LEVEL:-5}"
-  if ! "$MAGICK" "$file" -define "png:compression-level=$level" "$tmp" 2>/dev/null \
+  if ! bounded 60 "$MAGICK" -define filename:literal=true "$file" \
+    -define "png:compression-level=$level" "$tmp" 2>/dev/null \
     || [[ ! -s $tmp ]]; then
     rm -f -- "$tmp" 2>/dev/null
     emit_optimize "$file" "$before" "$before" false
@@ -823,6 +933,11 @@ if [[ -n $OPTIMIZE ]]; then
   if [[ ! -f $file ]]; then
     rm -f -- "$tmp" 2>/dev/null
     emit_fail gone
+    exit 0
+  fi
+  if [[ $(stat -c '%s %Z %i' -- "$file" 2>/dev/null) != "$identity" ]]; then
+    rm -f -- "$tmp" 2>/dev/null
+    emit_optimize "$file" "$before" "$before" false
     exit 0
   fi
 
@@ -849,8 +964,8 @@ fullscreen | previous)
   fi
 
   if [[ $MODE == previous ]]; then
-    geometry=$(cat "$LAST_REGION" 2>/dev/null || true)
-    if [[ -z $geometry ]]; then
+    geometry=$(head -c 64 -- "$LAST_REGION" 2>/dev/null | head -n 1 || true)
+    if [[ -z $geometry ]] || ! geometry_ok "$geometry"; then
       emit_fail no-previous
       exit 0
     fi
@@ -889,9 +1004,13 @@ mkdir -p "$dir" 2>/dev/null || {
   emit_fail write-failed
   exit 0
 }
-file=$(unique_path "$dir" "screenshot-$(stamp)" "png")
+file=$(unique_path "$dir" "screenshot-$(stamp)" "png") || {
+  emit_fail write-failed
+  exit 0
+}
+CLAIMED="$file"
 
-if ! "$GRIM" -g "$geometry" "$file" 2>/dev/null || [[ ! -s $file ]]; then
+if ! bounded 5 "$GRIM" ${PNG_LEVEL:+-l "$PNG_LEVEL"} -g "$geometry" "$file" 2>/dev/null || [[ ! -s $file ]]; then
   rm -f "$file"
   emit_fail grim-failed
   exit 0

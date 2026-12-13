@@ -25,12 +25,19 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::io::Errno;
 
 use wayland_client::event_created_child;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
@@ -53,9 +60,24 @@ use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1
 /// long enough to be used, without the directory growing forever.
 const SNAPSHOTS_KEPT: usize = 10;
 
+/// The largest image this helper will hold. A screenshot of an 8K display is a few
+/// tens of megabytes; anything past this is not a shot, and it would sit in memory
+/// for as long as the selection lives.
+const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// How long a paste may make no progress before it is abandoned. A paster that
+/// asks for the image and never reads it must not hold anything up for long.
+const SEND_STALL: Duration = Duration::from_secs(5);
+
+/// Pastes served at once. Each runs on its own thread so a stalled one never
+/// blocks the event loop (and with it `cancelled`, and every other paste).
+const MAX_CONCURRENT_SENDS: usize = 8;
+
+static ACTIVE_SENDS: AtomicUsize = AtomicUsize::new(0);
+
 struct Clipboard {
     image_mime: &'static str,
-    image: Vec<u8>,
+    image: Arc<[u8]>,
     path: Option<String>,
     uri: String,
     gnome: String,
@@ -63,13 +85,13 @@ struct Clipboard {
 }
 
 impl Clipboard {
-    fn payload(&self, mime: &str) -> Option<&[u8]> {
+    fn payload(&self, mime: &str) -> Option<Arc<[u8]>> {
         match mime {
-            m if m == self.image_mime && !self.image.is_empty() => Some(&self.image),
-            "text/plain" => self.path.as_ref().map(|path| path.as_bytes()),
-            "text/uri-list" => Some(self.uri.as_bytes()),
-            "x-special/gnome-copied-files" => Some(self.gnome.as_bytes()),
-            "application/x-kde-cutselection" => Some(b"0"),
+            m if m == self.image_mime && !self.image.is_empty() => Some(Arc::clone(&self.image)),
+            "text/plain" => self.path.as_ref().map(|path| Arc::from(path.as_bytes())),
+            "text/uri-list" => Some(Arc::from(self.uri.as_bytes())),
+            "x-special/gnome-copied-files" => Some(Arc::from(self.gnome.as_bytes())),
+            "application/x-kde-cutselection" => Some(Arc::from(b"0".as_slice())),
             _ => None,
         }
     }
@@ -78,12 +100,62 @@ impl Clipboard {
         let Some(bytes) = self.payload(mime) else {
             return;
         };
-        // A pasting client that goes away must not kill the owner, so write
-        // errors (EPIPE included, since Rust ignores SIGPIPE) are not fatal.
-        let mut file = File::from(fd);
-        let _ = file.write_all(bytes);
-        let _ = file.flush();
+        // Past the cap the request is dropped: closing the fd tells the paster
+        // there is nothing, instead of queueing work behind stalled readers.
+        if ACTIVE_SENDS.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_SENDS {
+            ACTIVE_SENDS.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        let spawned = thread::Builder::new()
+            .name("send".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                // A pasting client that goes away must not kill the owner, so write
+                // errors (EPIPE included, since Rust ignores SIGPIPE) are not fatal.
+                let _ = write_with_deadline(fd, &bytes, SEND_STALL);
+                ACTIVE_SENDS.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            ACTIVE_SENDS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
+}
+
+/// Write all of `bytes` to `fd`, giving up once the reader has made no progress
+/// for `stall`. The fd is switched to non-blocking so a reader that stops reading
+/// costs a poll timeout, not a thread blocked in write(2) forever.
+fn write_with_deadline(fd: OwnedFd, bytes: &[u8], stall: Duration) -> rustix::io::Result<()> {
+    let flags = fcntl_getfl(&fd)?;
+    fcntl_setfl(&fd, flags | OFlags::NONBLOCK)?;
+    let mut written = 0;
+    let mut last_progress = Instant::now();
+    while written < bytes.len() {
+        match rustix::io::write(&fd, &bytes[written..]) {
+            Ok(0) => return Err(Errno::PIPE),
+            Ok(count) => {
+                written += count;
+                last_progress = Instant::now();
+            }
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => {
+                let left = stall.saturating_sub(last_progress.elapsed());
+                if left.is_zero() {
+                    return Err(Errno::TIMEDOUT);
+                }
+                let timeout = Timespec::try_from(left).unwrap_or(Timespec {
+                    tv_sec: 1,
+                    tv_nsec: 0,
+                });
+                let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 impl Dispatch<ZwlrDataControlSourceV1, ()> for Clipboard {
@@ -177,17 +249,26 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Clipboard {
     }
 }
 
-fn state_home() -> PathBuf {
+/// The user's own state directory. There is no shared fallback (a world-writable
+/// /tmp would put screen content where other users can see the names, and race
+/// for them): without one, the file representations are simply not offered.
+fn state_home() -> Option<PathBuf> {
     env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
 }
 
 /// A copy of the shot for the file representations, so the pasted file cannot
 /// dangle when the original is edited, renamed or deleted.
 fn snapshot(source: &Path, data: &[u8]) -> std::io::Result<PathBuf> {
-    let root = state_home().join("snapmenu/clipboard");
+    let root = state_home()
+        .ok_or_else(|| std::io::Error::other("no state directory"))?
+        .join("snapmenu/clipboard");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
@@ -254,7 +335,8 @@ fn run() -> Result<(), String> {
 
     let source = PathBuf::from(&args[1]);
     let source = source.canonicalize().unwrap_or(source);
-    let data = fs::read(&source).map_err(|error| format!("{}: {error}", source.display()))?;
+    let data = read_bounded(&source, MAX_SOURCE_BYTES)
+        .map_err(|error| format!("{}: {error}", source.display()))?;
     let image_mime = detect_image_mime(&source, &data);
 
     // The file representations come from the snapshot; text/plain keeps the
@@ -279,7 +361,11 @@ fn run() -> Result<(), String> {
     // reported success to the caller.
     let state = Clipboard {
         image_mime,
-        image: if path_only { Vec::new() } else { data },
+        image: if path_only {
+            Arc::from(Vec::new())
+        } else {
+            Arc::from(data)
+        },
         path: if temporary {
             None
         } else {
@@ -299,10 +385,6 @@ fn run() -> Result<(), String> {
         Connection::connect_to_env().map_err(|error| format!("no Wayland session: {error}"))?;
     let (globals, mut queue) = registry_queue_init::<Clipboard>(&connection)
         .map_err(|error| format!("registry: {error}"))?;
-    if temporary {
-        // Past the point where the run can fail for want of a session or a protocol.
-        let _ = fs::remove_file(&source);
-    }
     let qh = queue.handle();
     // v1 is enough: primary selection is not something this helper serves.
     let manager: ZwlrDataControlManagerV1 = globals
@@ -334,13 +416,38 @@ fn run() -> Result<(), String> {
     queue
         .roundtrip(&mut state)
         .map_err(|error| format!("roundtrip: {error}"))?;
+    if temporary {
+        // Only now is the selection really ours: every step that can fail (the
+        // session, the protocol, the seat, the handshake) has succeeded, so the
+        // temporary file can go without the shot being lost.
+        let _ = fs::remove_file(&source);
+    }
 
     while !state.finished {
         if queue.blocking_dispatch(&mut state).is_err() {
             break;
         }
     }
+    // A paste that started before the selection moved on still gets its bytes:
+    // exiting now would cut it short. Each send gives up on its own once stalled.
+    let draining = Instant::now();
+    while ACTIVE_SENDS.load(Ordering::SeqCst) > 0 && draining.elapsed() < SEND_STALL * 2 {
+        thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
+}
+
+/// Read a whole file, refusing one larger than `limit` without reading it all.
+fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        return Err(std::io::Error::other(
+            "larger than the clipboard helper takes",
+        ));
+    }
+    Ok(data)
 }
 
 fn detect_image_mime(path: &Path, data: &[u8]) -> &'static str {
@@ -472,20 +579,57 @@ mod tests {
     fn payload_serves_detected_image_mime_only() {
         let clip = Clipboard {
             image_mime: "image/jpeg",
-            image: b"\xff\xd8\xff\xe0".to_vec(),
+            image: Arc::from(b"\xff\xd8\xff\xe0".as_slice()),
             path: Some("/tmp/photo.jpg".into()),
             uri: "file:///tmp/photo.jpg\r\n".into(),
             gnome: "copy\nfile:///tmp/photo.jpg".into(),
             finished: false,
         };
         assert_eq!(
-            clip.payload("image/jpeg"),
+            clip.payload("image/jpeg").as_deref(),
             Some(b"\xff\xd8\xff\xe0".as_slice())
         );
         assert_eq!(clip.payload("image/png"), None);
         assert_eq!(
-            clip.payload("text/plain"),
+            clip.payload("text/plain").as_deref(),
             Some(b"/tmp/photo.jpg".as_slice())
         );
+    }
+
+    #[test]
+    fn a_reader_that_never_reads_is_abandoned() {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        // Far more than a pipe buffers, and nobody reads it.
+        let bytes = vec![0u8; 4 * 1024 * 1024];
+        let started = Instant::now();
+        let result = write_with_deadline(writer, &bytes, Duration::from_millis(200));
+        assert_eq!(result, Err(Errno::TIMEDOUT));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(reader);
+    }
+
+    #[test]
+    fn a_reader_that_reads_gets_everything() {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected = bytes.clone();
+        let drain = thread::spawn(move || {
+            let mut out = Vec::new();
+            File::from(reader).read_to_end(&mut out).unwrap();
+            out
+        });
+        write_with_deadline(writer, &bytes, Duration::from_secs(2)).unwrap();
+        assert_eq!(drain.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn an_oversized_source_is_refused() {
+        let dir = env::temp_dir().join(format!("snapmenu-clip-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.png");
+        fs::write(&file, vec![1u8; 2048]).unwrap();
+        assert!(read_bounded(&file, 1024).is_err());
+        assert_eq!(read_bounded(&file, 2048).unwrap().len(), 2048);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

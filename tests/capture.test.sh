@@ -18,6 +18,12 @@ CALLS=""
 FIXTURES=""
 ROOT=""
 
+# With no --dir, the helper falls back to the caller's own folders
+# ($SNAPMENU_DIR, then Omasnap's, then user-dirs.dirs, then ~/Pictures). None of
+# those may be the real ones: run_capture gives every case its own HOME and
+# XDG_CONFIG_HOME, and the screenshot-folder variables start out unset.
+unset SNAPMENU_DIR OMASNAP_SCREENSHOT_DIR OMARCHY_SCREENSHOT_DIR XDG_STATE_HOME
+
 # ------------------------------------------------------------------ reporting
 
 pass() { PASS=$((PASS + 1)); }
@@ -105,6 +111,7 @@ mkdir -p "$(dirname "$out")"; printf "CROPPED" >"$out"'
 # smaller file, a bigger one, or deleting the input first (a shot deleted mid-pass).
 stub_magick_optimize() { # body
   stub_recorder magick "out=\"\${!#}\"
+in=\"\$3\"
 $1"
 }
 
@@ -114,7 +121,7 @@ stub_vips() {
   cat >"$CASE/bin/vips" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$CALLS/vips.log"
-out="\$3"
+out="\${3%%[*}"
 mkdir -p "\$(dirname "\$out")"
 printf "CROPPED" >"\$out"
 EOF
@@ -187,7 +194,17 @@ EOF
 # The helper runs with every tool override pointing at $CASE/bin and the state
 # directory inside the case, so it cannot touch anything real.
 run_capture() {
+  # A case may point HOME or XDG_CONFIG_HOME somewhere of its own, but only
+  # inside its temp directory.
+  local home="$HOME" config="${XDG_CONFIG_HOME:-}" runtime="${XDG_RUNTIME_DIR:-}"
+  [[ $home == "$ROOT"/* ]] || home="$CASE/home"
+  [[ $config == "$ROOT"/* ]] || config="$CASE/config"
+  [[ $runtime == "$ROOT"/* ]] || runtime="$CASE/run"
   env \
+    HOME="$home" \
+    XDG_CONFIG_HOME="$config" \
+    XDG_RUNTIME_DIR="$runtime" \
+    SNAPMENU_FREEZE_DIR="${SNAPMENU_FREEZE_DIR-$CASE/state/freeze}" \
     SNAPMENU_GRIM="$CASE/bin/grim" \
     SNAPMENU_HYPRCTL="$CASE/bin/hyprctl" \
     SNAPMENU_WL_PASTE="$CASE/bin/wl-paste" \
@@ -202,6 +219,132 @@ run_capture() {
 }
 
 # ---------------------------------------------------------------------- cases
+
+case_geometry_is_never_evaluated() {
+  new_case "geometry that is not plain integers is refused, never evaluated"
+  write_monitor_fixture 1
+  stub_grim
+  stub_magick magick
+  stub_hyprctl 0
+  printf 'PNG' >"$CASE/state/frame.ppm"
+  local json marker="$CASE/pwned"
+
+  # bash arithmetic evaluates array subscripts, so this would run a command.
+  json=$(run_capture --crop "100,100 300x200" --freeze-file "$CASE/state/frame.ppm" \
+    --origin "a[\$(touch $marker)],0" --dir "$CASE/out")
+  assert_eq "a crafted origin is refused" "$(jq_str "$json" '.reason')" "bad-geometry"
+  json=$(run_capture --crop "x[\$(touch $marker)],0 300x200" --freeze-file "$CASE/state/frame.ppm" \
+    --dir "$CASE/out")
+  assert_eq "a crafted crop is refused" "$(jq_str "$json" '.reason')" "bad-geometry"
+  json=$(run_capture --freeze --settle-area "1,1 2x2; touch $marker")
+  assert_eq "a crafted settle area is refused" "$(jq_str "$json" '.reason')" "bad-geometry"
+  json=$(run_capture --crop "1,1 2x2" --freeze-file "$CASE/state/frame.ppm" --scale '1+$(touch x)' \
+    --dir "$CASE/out")
+  assert_eq "a crafted scale is refused" "$(jq_str "$json" '.reason')" "bad-geometry"
+
+  printf 'y[$(touch %s)],0 70x80\n' "$marker" >"$CASE/state/last-region"
+  json=$(run_capture --mode previous --dir "$CASE/out")
+  assert_eq "a crafted last region is no region" "$(jq_str "$json" '.reason')" "no-previous"
+
+  assert_file_missing "nothing was run" "$marker"
+  assert_eq "and nothing was written" "$(ls -A "$CASE/out" | wc -l)" "0"
+}
+
+case_a_failed_capture_removes_only_its_own_file() {
+  new_case "a failed capture never removes a shot it did not write"
+  write_monitor_fixture 1
+  stub_hyprctl 0
+  # grim fails; a shot of the same second already exists, from another capture.
+  stub_recorder grim 'exit 1'
+  local stamp
+  stamp=$(date +'%Y-%m-%d_%H-%M-%S')
+  printf 'theirs' >"$CASE/out/screenshot-$stamp.png"
+
+  local json
+  json=$(run_capture --mode fullscreen --dir "$CASE/out")
+  assert_eq "the capture failed" "$(jq_str "$json" '.reason')" "grim-failed"
+  assert_eq "the other shot is untouched" "$(cat "$CASE/out/screenshot-$stamp.png" 2>/dev/null)" "theirs"
+  assert_eq "and no empty file is left behind" "$(find "$CASE/out" -empty | wc -l)" "0"
+}
+
+case_a_name_is_claimed_before_it_is_written() {
+  new_case "two shots in one second get two files"
+  write_monitor_fixture 1
+  stub_hyprctl 0
+  stub_grim
+  local a b
+  a=$(run_capture --mode fullscreen --dir "$CASE/out")
+  b=$(run_capture --mode fullscreen --dir "$CASE/out")
+  assert_eq "both ok" "$(jq_str "$a" '.ok') $(jq_str "$b" '.ok')" "true true"
+  if [[ $(jq_str "$a" '.path') != "$(jq_str "$b" '.path')" ]]; then pass; else fail "same path twice"; fi
+  assert_eq "shots are owner-only" "$(stat -c %a "$(jq_str "$b" '.path')")" "600"
+}
+
+case_crop_leaves_a_foreign_frame_alone() {
+  new_case "--crop deletes the frame only when it is one of the helper's own"
+  stub_magick magick
+  stub_grim
+  printf 'PNG' >"$CASE/state/not-a-frame.png"
+  mkdir -p "$CASE/state/freeze"
+  printf 'PNG' >"$CASE/state/freeze/freeze-2020-01-01_00-00-00.ppm"
+
+  run_capture --crop "1,1 2x2" --freeze-file "$CASE/state/not-a-frame.png" --dir "$CASE/out" >/dev/null
+  assert_file_exists "a path outside the freeze dir is kept" "$CASE/state/not-a-frame.png"
+  run_capture --crop "1,1 2x2" --freeze-file "$CASE/state/freeze/freeze-2020-01-01_00-00-00.ppm" \
+    --dir "$CASE/out" >/dev/null
+  assert_file_missing "its own frame goes" "$CASE/state/freeze/freeze-2020-01-01_00-00-00.ppm"
+  assert_contains "ImageMagick reads names literally" "$(cat "$CALLS/magick.log")" "filename:literal=true"
+}
+
+case_clipboard_rejects_bytes_that_are_not_the_image() {
+  new_case "--from-clipboard refuses bytes that are not the advertised image"
+  printf '<html>not a png</html>' >"$FIXTURES/fake"
+  stub_wl_paste "image/png" "$FIXTURES/fake"
+  local json
+  json=$(run_capture --from-clipboard --dir "$CASE/out")
+  assert_eq "refused" "$(jq_str "$json" '.reason')" "clipboard-failed"
+  assert_eq "and nothing is left in the folder" "$(ls -A "$CASE/out" | wc -l)" "0"
+}
+
+case_optimize_keeps_an_edit_made_meanwhile() {
+  new_case "--optimize does not overwrite a shot edited while it ran"
+  printf 'a big fat png payload' >"$CASE/out/shot.png"
+  stub_magick_optimize 'printf "edited by the user, and much longer than before" >"$in"; printf tiny >"$out"'
+  local json
+  json=$(run_capture --optimize "$CASE/out/shot.png")
+  assert_eq "nothing saved" "$(jq_str "$json" '.saved')" "false"
+  assert_eq "the edit stands" "$(cat "$CASE/out/shot.png")" "edited by the user, and much longer than before"
+  assert_eq "and the copy is gone" "$(ls -A "$CASE/out" | wc -l)" "1"
+}
+
+case_a_hung_tool_is_ended() {
+  new_case "a hung grim is ended by its deadline and leaves nothing behind"
+  write_monitor_fixture 1
+  stub_hyprctl 0
+  stub_recorder grim 'exec sleep 30'
+  local json started
+  started=$SECONDS
+  json=$(run_capture --mode fullscreen --dir "$CASE/out")
+  assert_eq "it fails" "$(jq_str "$json" '.reason')" "grim-failed"
+  if ((SECONDS - started < 10)); then pass; else fail "took $((SECONDS - started))s"; fi
+  assert_eq "and no claimed file is left" "$(ls -A "$CASE/out" | wc -l)" "0"
+}
+
+case_a_terminated_capture_leaves_nothing_behind() {
+  new_case "a capture the shell terminates removes the file it claimed"
+  write_monitor_fixture 1
+  stub_hyprctl 0
+  stub_recorder grim 'exec sleep 30'
+  run_capture --mode fullscreen --dir "$CASE/out" >/dev/null &
+  local pid=$!
+  for _ in $(seq 1 50); do
+    [[ -n $(ls -A "$CASE/out") ]] && break
+    sleep 0.05
+  done
+  kill -TERM "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  assert_eq "the claimed file went with it" "$(ls -A "$CASE/out" | wc -l)" "0"
+}
 
 case_freeze_reports_the_focused_monitor() {
   new_case "--freeze reports the focused monitor in logical coordinates"
@@ -331,11 +474,9 @@ case_freeze_settles_before_capturing() {
   probes=$(grep -c -- '-g .* 96x96 -$' "$CALLS/grim.log")
   if ((probes >= 2)); then pass; else fail "expected 2+ settle probes, saw $probes"; fi
   assert_contains "and then the frame itself" "$(cat "$CALLS/grim.log")" "freeze/"
-  # The freeze asks for a cheaply compressed PNG: the default level costs ~100ms per
-  # capture, and level 1 keeps the file at 1.4MB rather than the 15MB of level 0.
-  assert_contains "at the cheap compression level" "$(cat "$CALLS/grim.log")" "-l 1"
-  assert_contains "with the level configurable" \
-    "$(grep -c 'SNAPMENU_PNG_LEVEL' "$SCRIPT" || true)" "1"
+  # The freeze is uncompressed: a PNG costs 60ms more to write and more to crop.
+  assert_contains "as an uncompressed PPM" "$(cat "$CALLS/grim.log")" "-t ppm"
+  assert_contains "named for what it is" "$(cat "$CALLS/grim.log")" ".ppm"
 }
 
 case_freeze_settles_on_the_rectangle_it_is_given() {
@@ -394,15 +535,33 @@ case_freeze_keeps_only_the_newest_frame() {
   stub_grim
   stub_hyprctl 0
   mkdir -p "$CASE/state/freeze"
-  : >"$CASE/state/freeze/freeze-2020-01-01_00-00-00.png"
+  : >"$CASE/state/freeze/freeze-2020-01-01_00-00-00.ppm"
   : >"$CASE/state/freeze/freeze-2020-01-02_00-00-00.png"
 
   run_capture --freeze >/dev/null
-  assert_file_missing "old frame 1 removed" "$CASE/state/freeze/freeze-2020-01-01_00-00-00.png"
-  assert_file_missing "old frame 2 removed" "$CASE/state/freeze/freeze-2020-01-02_00-00-00.png"
+  assert_file_missing "old frame 1 removed" "$CASE/state/freeze/freeze-2020-01-01_00-00-00.ppm"
+  assert_file_missing "old PNG frame removed" "$CASE/state/freeze/freeze-2020-01-02_00-00-00.png"
   local count
-  count=$(find "$CASE/state/freeze" -name 'freeze-*.png' | wc -l)
+  count=$(find "$CASE/state/freeze" -name 'freeze-*' | wc -l)
   assert_eq "one frame left" "$count" "1"
+}
+
+case_freeze_lives_in_the_runtime_dir() {
+  new_case "--freeze writes to the runtime dir, not the disk, by default"
+  write_monitor_fixture 1
+  stub_grim
+  stub_hyprctl 0
+  mkdir -p "$CASE/run" "$CASE/state/freeze"
+  chmod 700 "$CASE/run"
+  # A frame left on disk by an older version goes as well.
+  : >"$CASE/state/freeze/freeze-2020-01-01_00-00-00.png"
+
+  local json
+  json=$(SNAPMENU_FREEZE_DIR='' XDG_RUNTIME_DIR="$CASE/run" run_capture --freeze --no-settle)
+  assert_contains "frame under the runtime dir" "$(jq_str "$json" '.path')" "$CASE/run/snapmenu/freeze/freeze-"
+  assert_file_exists "frame file exists" "$(jq_str "$json" '.path')"
+  assert_eq "freeze dir is owner-only" "$(stat -c %a "$CASE/run/snapmenu/freeze")" "700"
+  assert_file_missing "legacy on-disk frame removed" "$CASE/state/freeze/freeze-2020-01-01_00-00-00.png"
 }
 
 case_crop_converts_logical_geometry_to_pixels() {
@@ -639,9 +798,37 @@ case_crop_prefers_libvips() {
   assert_eq "the pixels are the cropper's, not grim's" "$(cat "$(jq_str "$json" '.path')")" "CROPPED"
   # vips takes the rectangle as four numbers instead of one -crop argument.
   assert_contains "vips got the physical rectangle" "$(cat "$CALLS/vips.log")" \
-    "crop $CASE/state/freeze.png $(jq_str "$json" '.path') 160 160 480 320"
+    "crop $CASE/state/freeze.png[access=sequential] $(jq_str "$json" '.path') 160 160 480 320"
   assert_file_missing "ImageMagick is not needed when libvips is there" "$CALLS/magick.log"
   assert_file_missing "and neither is grim" "$CALLS/grim.log"
+}
+
+case_png_level_is_passed_to_every_writer() {
+  new_case "--png-level reaches vips, ImageMagick and grim; without it, nothing is forced"
+  printf 'PNG' >"$CASE/state/freeze.png"
+  stub_vips
+  stub_grim
+  write_monitor_fixture 1
+  stub_hyprctl 0
+
+  local json
+  json=$(run_capture --crop "100,100 300x200" --freeze-file "$CASE/state/freeze.png" \
+    --dir "$CASE/out" --png-level 1)
+  assert_eq "ok" "$(jq_str "$json" '.ok')" "true"
+  assert_contains "vips writes at level 1" "$(cat "$CALLS/vips.log")" ".png[compression=1] "
+  json=$(run_capture --mode fullscreen --dir "$CASE/out" --png-level 1)
+  assert_contains "grim writes at level 1" "$(cat "$CALLS/grim.log")" "-l 1 -g"
+  json=$(run_capture --mode fullscreen --dir "$CASE/out")
+  assert_eq "without the flag grim keeps its own default" "$(tail -n 1 "$CALLS/grim.log" | grep -c -- '-l ')" "0"
+
+  rm -f "$CASE/bin/vips"
+  stub_magick magick
+  json=$(run_capture --crop "100,100 300x200" --freeze-file "$CASE/state/freeze.png" \
+    --dir "$CASE/out" --png-level 1)
+  assert_contains "ImageMagick writes at level 1" "$(cat "$CALLS/magick.log")" "png:compression-level=1"
+
+  json=$(run_capture --mode fullscreen --dir "$CASE/out" --png-level 'x')
+  assert_eq "a level that is not a digit is refused" "$(jq_str "$json" '.reason')" "bad-geometry"
 }
 
 case_crop_handles_negative_origins_and_scale_two() {
@@ -762,7 +949,7 @@ case_previous_needs_a_region_first() {
 
 case_clipboard_imports_an_image() {
   new_case "--from-clipboard writes the clipboard image out"
-  printf 'IMAGEDATA' >"$FIXTURES/payload"
+  printf '\x89PNG\r\n\x1a\nIMAGEDATA' >"$FIXTURES/payload"
   stub_wl_paste "image/png image/jpeg" "$FIXTURES/payload"
 
   local json
@@ -771,7 +958,7 @@ case_clipboard_imports_an_image() {
   assert_eq "mode" "$(jq_str "$json" '.mode')" "clipboard"
   assert_contains "png extension" "$(jq_str "$json" '.path')" "clipboard-"
   assert_contains "extension from mime" "$(jq_str "$json" '.path')" ".png"
-  assert_eq "payload copied" "$(cat "$(jq_str "$json" '.path')")" "IMAGEDATA"
+  assert_eq "payload copied" "$(cmp -s "$(jq_str "$json" '.path')" "$FIXTURES/payload" && echo same)" "same"
 
   new_case "--from-clipboard reports PNG dimensions from IHDR"
   printf '%s' "iVBORw0KGgoAAAANSUhEUgAAAAcAAAADAQMAAABlDYeGAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAADUExURQAA/4p40lcAAAAHdElNRQfqCg0LOAYxeKQXAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTEwLTEzVDExOjU2OjA2" \
@@ -804,7 +991,7 @@ case_clipboard_prefers_png_and_reports_empty() {
   assert_eq "export dir stays completely clean" "$(ls -A "$CASE/out" | wc -l)" "0"
 
   new_case "--from-clipboard accepts a payload right at the byte ceiling"
-  head -c 1024 /dev/zero | tr '\0' 'P' >"$FIXTURES/exact.png"
+  { printf '\x89PNG\r\n\x1a\n'; head -c 1016 /dev/zero | tr '\0' 'P'; } >"$FIXTURES/exact.png"
   stub_wl_paste "image/png" "$FIXTURES/exact.png"
   json=$(SNAPMENU_CLIPBOARD_MAX_BYTES=1024 run_capture --from-clipboard --dir "$CASE/out")
   assert_eq "exact ceiling ok" "$(jq_str "$json" '.ok')" "true"
@@ -947,7 +1134,7 @@ case_optimize_does_not_rename_a_deleted_shot_back() {
   printf 'a big fat png payload' >"$CASE/out/shot.png"
   # Deleting a shot takes a moment, and the pass takes longer than that. The replacement
   # is smaller, so only the deleted file can stop it being renamed into place.
-  stub_magick_optimize 'rm -f -- "$1"; printf tiny >"$out"'
+  stub_magick_optimize 'rm -f -- "$in"; printf tiny >"$out"'
 
   local json
   json=$(run_capture --optimize "$CASE/out/shot.png")
@@ -1007,6 +1194,7 @@ case_no_anim_turns_off_the_layer_fade
 case_no_anim_falls_back_to_the_keyword
 case_cursor_is_left_out_by_default
 case_freeze_keeps_only_the_newest_frame
+case_freeze_lives_in_the_runtime_dir
 case_freeze_skips_the_settle_probe_when_asked
 case_freeze_reports_no_monitor
 case_state_and_shots_are_owner_only
@@ -1036,6 +1224,15 @@ case_optimize_does_not_rename_a_deleted_shot_back
 case_optimize_without_imagemagick
 case_optimize_reports_a_file_that_is_not_there
 case_unknown_requests_are_refused
+case_geometry_is_never_evaluated
+case_png_level_is_passed_to_every_writer
+case_a_failed_capture_removes_only_its_own_file
+case_a_name_is_claimed_before_it_is_written
+case_crop_leaves_a_foreign_frame_alone
+case_clipboard_rejects_bytes_that_are_not_the_image
+case_optimize_keeps_an_edit_made_meanwhile
+case_a_hung_tool_is_ended
+case_a_terminated_capture_leaves_nothing_behind
 
 printf '\n  capture helper: %d passed, %d failed\n' "$PASS" "$FAIL"
 ((FAIL == 0))

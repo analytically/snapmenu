@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "SnapmenuModel.js" as Model
 
@@ -133,7 +134,7 @@ BarWidget {
     labelText: !root.vertical && root.icon.label ? root.icon.label : ""
     slotSize: Style.bar.iconSlot * (labelText !== "" ? 2 : 1)
     active: root.icon.tone !== "idle"
-    activeColor: root.icon.tone === "recording" ? Color.urgent : Color.accent
+    activeColor: root.icon.tone === "recording" ? Commons.Color.urgent : Commons.Color.accent
     tooltipText: root.icon.tooltip
     onPressed: function (eventButton) {
       if (!root.bar) return
@@ -153,12 +154,24 @@ BarWidget {
   }
 
   // Recording can start or stop anywhere — a keybinding, Omarchy's own capture
-  // menu, its screen-recording indicator — so the glyph follows with a slow
-  // poll instead of waiting to be told. One pgrep every five seconds is the
-  // cheapest way to stay honest.
+  // menu, its screen-recording indicator — so the glyph follows Omarchy's recorder
+  // through the PID file it writes when a recording starts and removes when it
+  // stops. Nothing runs while nothing records: an idle bar icon starts no process
+  // and no timer (a pgrep -f every five seconds cost ~12ms of CPU and a wake-up).
+  readonly property string recorderPidPath:
+    (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/0") + "/omarchy-screenrecord-pid"
+
+  Commons.WatchedFile {
+    id: recorderPid
+    path: root.recorderPidPath
+    onTextChanged: root.refreshIconState()
+  }
+
+  // While a recording runs, a slow poll is the backstop for a recorder that dies
+  // without removing its PID file.
   Timer {
     interval: 5000
-    running: true
+    running: root.recording
     repeat: true
     onTriggered: root.refreshIconState()
   }

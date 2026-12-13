@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
 import "SnapmenuModel.js" as Model
 
 // The frozen-screen region picker, drawn by the shell instead of by slurp.
@@ -34,7 +35,7 @@ PanelWindow {
   // The wash over a picked window. Visible on a dark theme, mild on a light one.
   // Overridden by the setting; this is the same default it carries.
   property real glazeAlpha: 0.1
-  readonly property color scrim: Util.alpha(Color.background, scrimAlpha)
+  readonly property color scrim: Util.alpha(Commons.Color.background, scrimAlpha)
 
   // Drag state, in overlay-local logical pixels.
   property bool dragging: false
@@ -269,7 +270,7 @@ PanelWindow {
       y: chrome.rect.y
       width: chrome.rect.width
       height: chrome.rect.height
-      color: Util.alpha(Color.foreground, selector.glazeAlpha)
+      color: Util.alpha(Commons.Color.foreground, selector.glazeAlpha)
     }
 
     // Crosshair, before anything is selected.
@@ -279,7 +280,7 @@ PanelWindow {
       y: 0
       width: 1
       height: parent.height
-      color: Util.alpha(Color.foreground, 0.45)
+      color: Util.alpha(Commons.Color.foreground, 0.45)
     }
 
     Rectangle {
@@ -288,7 +289,7 @@ PanelWindow {
       y: selector.cursorY
       width: parent.width
       height: 1
-      color: Util.alpha(Color.foreground, 0.45)
+      color: Util.alpha(Commons.Color.foreground, 0.45)
     }
 
     Rectangle {
@@ -300,9 +301,9 @@ PanelWindow {
       anchors.top: parent.top
       anchors.topMargin: Style.space(18)
       radius: Style.cornerRadius
-      color: Util.alpha(Color.background, 0.85)
+      color: Util.alpha(Commons.Color.background, 0.85)
       border.width: 1
-      border.color: Util.alpha(Color.foreground, 0.25)
+      border.color: Util.alpha(Commons.Color.foreground, 0.25)
 
       Row {
         id: legendRow
@@ -314,7 +315,7 @@ PanelWindow {
         Text {
           textFormat: Text.PlainText
           text: Model.ICON.camera
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: Style.font.menuFamily
           font.pixelSize: Style.font.iconLarge
           anchors.verticalCenter: parent.verticalCenter
@@ -324,7 +325,7 @@ PanelWindow {
           id: legendHint
           textFormat: Text.PlainText
           text: selector.legendText()
-          color: Color.foreground
+          color: Commons.Color.foreground
           font.family: Style.font.menuFamily
           font.pixelSize: Style.font.body
           anchors.verticalCenter: parent.verticalCenter
@@ -341,7 +342,7 @@ PanelWindow {
               ? Model.dragConstraintLabel(selector.dragMode, selector.words) : ""
             return constraint ? ("—  " + label + "  ·  " + constraint) : ("—  " + label)
           }
-          color: Color.accent
+          color: Commons.Color.accent
           font.family: Style.font.menuFamily
           font.pixelSize: Style.font.body
           elide: Text.ElideRight
@@ -364,7 +365,7 @@ PanelWindow {
       color: "transparent"
       border.width: 1
       border.color: selector.snapMode
-        ? Util.alpha(Color.accent, 0.85) : Util.alpha(Color.foreground, 0.55)
+        ? Util.alpha(Commons.Color.accent, 0.85) : Util.alpha(Commons.Color.foreground, 0.55)
     }
 
     Rectangle {
@@ -373,7 +374,7 @@ PanelWindow {
       width: labelText.implicitWidth + Style.space(12)
       height: labelText.implicitHeight + Style.space(6)
       radius: Style.space(4)
-      color: Util.alpha(Color.background, 0.8)
+      color: Util.alpha(Commons.Color.background, 0.8)
 
       x: Math.max(0, Math.min(selector.width - width,
         chrome.rect.x + chrome.rect.width / 2 - width / 2))
@@ -386,7 +387,7 @@ PanelWindow {
         anchors.centerIn: parent
         textFormat: Text.PlainText
         text: Model.dimensionLabel(chrome.rect.width, chrome.rect.height, selector.words)
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.menuFamily
         font.pixelSize: Style.font.body
       }

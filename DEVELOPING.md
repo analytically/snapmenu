@@ -5,7 +5,7 @@ user-facing one.
 
 ## Requirements
 
-Omarchy 4.5, and `grim` (Omarchy ships it). Everything else is optional, and
+Omarchy 4.6 (4.5 works too), and `grim` (Omarchy ships it). Everything else is optional, and
 the plugin says which of it is missing rather than failing silently:
 
 | For | Needed | Without it |
@@ -14,7 +14,7 @@ the plugin says which of it is missing rather than failing silently:
 | Cropping a selection | `vips` (libvips), or `magick`/`convert`, or `ffmpeg` | grim reads the frozen frame back off the screen, which is exact but slower |
 | Clipboard as image **and** file | a Rust toolchain, then `make native` | `wl-copy --type image/png`, the image alone |
 | Removing a shot | `gio` (Omarchy ships it) | falls back to `rm` |
-| Annotate | `omasnap` (Omarchy 4.5 ships it) | the editor hand-off cannot open |
+| Annotate | `omasnap` (Omarchy ships it) | the editor hand-off cannot open |
 | Share | `omarchy-menu-share` | the row is not offered |
 
 The native clipboard helper is the only thing that needs building: Rust, linking
@@ -26,7 +26,10 @@ Region selection is done **in the shell**, not by slurp:
 
 1. `bin/snapmenu-capture.sh --freeze` waits for the card's layer surface to be
    withdrawn (it polls `hyprctl layers` instead of guessing at a sleep) and then
-   captures the focused monitor to a PNG. Nothing of Snapmenu can therefore
+   captures the focused monitor to an uncompressed PPM in
+   `$XDG_RUNTIME_DIR/snapmenu/freeze` (tmpfs, owner-only, gone at logout: the frozen
+   frame never reaches the disk). Measured on 2880x1800: 40 ms for the PPM against
+   100 ms for a level-1 PNG, and a faster crop from it. Nothing of Snapmenu can therefore
    appear in its own screenshot. Fullscreen and previous-area are single `grim`
    calls, and they wait for the layer the same way.
 2. `RegionSelector.qml` maps a full-screen layer surface on that monitor, shows the
@@ -53,9 +56,11 @@ not read; set Snapmenu's `exportDir` to the same path if desired.
 
 ## The two stages of a capture
 
-A capture writes PNG at `SNAPMENU_PNG_LEVEL` (default 1), because that level is what makes
-the card appear at once: grim at level 9 takes 1.5 s more on a 2880x1800 screen, and that
-second and a half would be in front of the card.
+With the re-compress on, the overlay passes `--png-level 1` and a capture is written at
+zlib level 1, because that level is what makes the card appear at once: a crop at the
+default level 6 takes ~120 ms against ~45 ms at level 1, and grim at level 9 takes 1.5 s
+more on a 2880x1800 screen — all of it in front of the card. With the re-compress off
+nothing is forced, and each tool writes its own default.
 
 The file is re-compressed afterwards by `--optimize <file> [--level N]` in the same script,
 at zlib level 5 by default (`optimizeShots`: 0 off, 5 balanced, 9 smallest). Three things
@@ -86,6 +91,35 @@ off) is deleted rather than sent to the Trash, and the temp directory is pruned.
 work on a file that is still there, `claimTempShot` marks it as taken when one of
 them hands it off, and `releaseTempShot` is what removes it when the card closes
 without anything taking it.
+
+## Limits and safety
+
+Everything the plugin reads from outside is bounded in size and in time, and nothing
+from outside is evaluated:
+
+- **Every external tool runs under a deadline** (`bounded` in the helper: `timeout`,
+  then KILL a second later): grim and hyprctl, the croppers, `gio trash`, and the
+  background re-compress. The overlay has its own watchdog over the freeze and the
+  one-shot captures, the crop and the clipboard import, so `busy` can never stay set
+  with nothing on screen.
+- **The clipboard import** is capped at 50 MiB and 2 s + 5 s, and the bytes must carry the
+  signature of the image type the clipboard owner advertised. The native clipboard
+  helper serves each paste on its own thread, non-blocking, and abandons a paster that
+  makes no progress for 5 s; at most 8 pastes run at once, and it refuses a source over
+  128 MiB.
+- **Geometry is plain integers or nothing.** `--crop`, `--origin`, `--settle-area`,
+  `--scale`, `--png-level` and the remembered last region are checked against strict
+  patterns before any of it reaches bash arithmetic (which would evaluate an expression).
+- **Output names are claimed atomically** (`set -C`, O_EXCL), so two captures in one
+  second never share a file, and a failed or interrupted capture removes only the file it
+  created. `--freeze-file` is deleted only when it is one of the helper's own frames.
+- **The history listing** returns the newest 24 shots, however large the export folder.
+- **An idle bar icon starts nothing.** It follows Omarchy's recorder through the PID
+  file the recorder writes, and polls only while a recording is running.
+
+Qt 6.12 (Omarchy 4.6) added a QtQuick type named `Color` that shadows the
+`qs.Commons` singleton, so every QML file reaches it as `Commons.Color` (with
+`import qs.Commons as Commons`). `tests/model.test.mjs` fails on a bare `Color.`.
 
 ## Files
 
@@ -213,8 +247,8 @@ the relay is a file watcher. `make deploy` does the copy-and-restart for you.
 The helper honours `SNAPMENU_GRIM`, `SNAPMENU_HYPRCTL`, `SNAPMENU_WL_PASTE`,
 `SNAPMENU_TIMEOUT`, `SNAPMENU_CLIPBOARD_MAX_BYTES`, `SNAPMENU_CLIPBOARD_TIMEOUT`,
 `SNAPMENU_MAGICK`, `SNAPMENU_CONVERT`, `SNAPMENU_FFMPEG`, `SNAPMENU_VIPS`,
-`SNAPMENU_GIO`, `SNAPMENU_RM`, `SNAPMENU_DIR`, `SNAPMENU_PNG_LEVEL` and
-`SNAPMENU_STATE_DIR` purely so the tests can point it at stubs; the defaults are
+`SNAPMENU_GIO`, `SNAPMENU_RM`, `SNAPMENU_DIR`, `SNAPMENU_STATE_DIR` and
+`SNAPMENU_FREEZE_DIR` purely so the tests can point it at stubs; the defaults are
 the absolute paths, so an inherited `PATH` still cannot stand in for a real tool.
 `SNAPMENU_KEEP_FREEZE=1` keeps the frame after a crop for pixel comparisons.
 

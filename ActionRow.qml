@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "SnapmenuModel.js" as Model
 
@@ -11,11 +12,11 @@ BorderSurface {
 
   property var row: null
   property bool hasCursor: false
-  property color foreground: Color.menu.text
-  property color selectedText: Color.menu.selectedText
-  property color selectedBackground: Color.menu.selectedBackground
+  property color foreground: Commons.Color.menu.text
+  property color selectedText: Commons.Color.menu.selectedText
+  property color selectedBackground: Commons.Color.menu.selectedBackground
   property var selectedBorderSpec: null
-  property color urgentColor: Color.urgent
+  property color urgentColor: Commons.Color.urgent
   property string fontFamily: Style.font.menuFamily
   property int cornerRadius: Style.cornerRadius
   property string toggleOnGlyph: Model.ICON.toggleOn
@@ -176,7 +177,7 @@ BorderSurface {
       anchors.verticalCenter: parent.verticalCenter
       text: Model.toggleGlyph(root.row ? root.row.value === true : false)
       color: (root.row && root.row.value === true)
-        ? (root.hasCursor ? root.selectedText : Color.accent)
+        ? (root.hasCursor ? root.selectedText : Commons.Color.accent)
         : Util.alpha(root.foreground, 0.35)
       font.family: root.fontFamily
       font.pixelSize: Style.font.iconLarge

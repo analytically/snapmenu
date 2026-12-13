@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "SnapmenuModel.js" as Model
 
@@ -272,9 +273,9 @@ Item {
               width: column.width
               row: modelData
               hasCursor: index === root.selectedIndex
-              foreground: Color.popups.text
-              selectedText: Color.accent
-              selectedBackground: Util.alpha(Color.foreground, 0.08)
+              foreground: Commons.Color.popups.text
+              selectedText: Commons.Color.accent
+              selectedBackground: Util.alpha(Commons.Color.foreground, 0.08)
               fontFamily: Style.font.menuFamily
               cornerRadius: Style.cornerRadius
               onHovered: root.selectedIndex = index
@@ -296,7 +297,7 @@ Item {
         visible: root.toast.length > 0
         textFormat: Text.PlainText
         text: root.toast
-        color: Color.accent
+        color: Commons.Color.accent
         font.family: Style.font.menuFamily
         font.pixelSize: Style.font.caption
       }

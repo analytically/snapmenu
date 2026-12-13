@@ -3,6 +3,7 @@ import Quickshell.Io
 import Quickshell.Wayland
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "SnapmenuModel.js" as Model
 
@@ -102,6 +103,10 @@ Item {
   // The rectangle a capture started from a popout must watch: the popout's own card
   // area, which the popup knows and passes along. Empty for other captures.
   property string settleArea: ""
+  // Bumped for each one-shot capture (fullscreen, previous) and by its watchdog.
+  property int captureProcToken: 0
+  // Deletes asked for while another was running, in order: [{path, permanently}].
+  property var deleteQueue: []
   property int armedDelay: Model.timerState().armedDelay
   property int countdown: Model.timerState().countdown
   property bool countingDown: Model.timerState().countingDown
@@ -208,16 +213,16 @@ Item {
     }, root.words)
   }
 
-  readonly property color scrim: Color.menu.scrim
-  readonly property color background: Color.menu.background
-  readonly property color foreground: Color.menu.text
-  readonly property color selectedText: Color.menu.selectedText
-  readonly property color selectedBackground: Color.menu.selectedBackground
+  readonly property color scrim: Commons.Color.menu.scrim
+  readonly property color background: Commons.Color.menu.background
+  readonly property color foreground: Commons.Color.menu.text
+  readonly property color selectedText: Commons.Color.menu.selectedText
+  readonly property color selectedBackground: Commons.Color.menu.selectedBackground
   // The surface token the theme uses for popups and menus, which resolves to the
   // accent unless a theme overrides it — the same border the bar dropdown draws, so
   // the menu looks the same wherever it appears.
   readonly property var borderSpec: Border.surfaceSpec("popups", "border",
-    Color.popups.border, Math.max(1, Style.space(2)))
+    Commons.Color.popups.border, Math.max(1, Style.space(2)))
   readonly property var selectedBorderSpec: Border.surfaceSpec("menu", "selected-border",
     selectedText, Style.space(1))
   readonly property string fontFamily: Style.font.menuFamily
@@ -309,6 +314,9 @@ Item {
     if (clipboardProc.running) clipboardProc.running = false
     cropWatchdog.stop()
     clipboardWatchdog.stop()
+    // A one-shot capture keeps running (its shot is still wanted), and so does its
+    // watchdog; a freeze was stopped above, so its watchdog goes with it.
+    if (!captureProc.running) captureWatchdog.stop()
     root.opened = false
     root.stageStack = []
     Model.clearCountdown()
@@ -518,9 +526,13 @@ Item {
     // popout's fade when this came from the dropdown.
     if (root.settleArea !== "") args = args.concat(["--settle-area", root.settleArea])
     if (root.settings.showCursor) args = args.concat(["--cursor"])
+    if (root.settings.optimizeShots > 0) args = args.concat(["--png-level", "1"])
     if (root.settings.exportDir) args = args.concat(["--dir", root.settings.exportDir])
     if (!root.settings.saveToDisk) args = args.concat(["--temp"])
     captureProc.command = ["/usr/bin/bash", root.captureScript].concat(args)
+    root.captureProcToken += 1
+    captureProc.token = root.captureProcToken
+    captureWatchdog.restart()
     captureProc.running = true
   }
 
@@ -556,6 +568,7 @@ Item {
     root.captureToken += 1
     freezeProc.token = root.captureToken
     freezeProc.command = ["/usr/bin/bash", root.captureScript].concat(args)
+    captureWatchdog.restart()
     freezeProc.running = true
   }
 
@@ -586,6 +599,9 @@ Item {
       "--mode", root.selectorMode]
     if (root.freezePath) args = args.concat(["--freeze-file", root.freezePath])
     if (root.freezeScale > 0) args = args.concat(["--scale", String(root.freezeScale)])
+    // The background pass compresses the shot once the card is up, so the shot
+    // itself is written fast; with that pass off it is written compact.
+    if (root.settings.optimizeShots > 0) args = args.concat(["--png-level", "1"])
     if (root.settings.exportDir) args = args.concat(["--dir", root.settings.exportDir])
     if (!root.settings.saveToDisk) args = args.concat(["--temp"])
     cropProc.command = ["/usr/bin/bash", root.captureScript].concat(args)
@@ -615,6 +631,7 @@ Item {
   }
 
   function abortCapture(reason) {
+    captureWatchdog.stop()
     root.captureFromPopout = false
     root.settleArea = ""
     root.trace("abortCapture:" + reason)
@@ -626,6 +643,7 @@ Item {
   }
 
   function finishCapture(stdout, exitCode) {
+    captureWatchdog.stop()
     root.captureFromPopout = false
     root.settleArea = ""
     var result = Model.parseCaptureResult(stdout)
@@ -747,7 +765,11 @@ Item {
     if (path !== "") root.queueOptimize(path)
   }
 
-  function handleOptimize(stdout) {
+  function handleOptimize(stdout, target) {
+    // Only the pass that is running: a stream that arrives after its fallback already
+    // moved the queue on must not end the next pass.
+    if (String(target || "") !== root.optimizingPath) return
+    optimizeExitFallback.stop()
     var result = Model.parseOptimizeResult(stdout)
     root.trace(result.saved
       ? "optimized:" + result.before + "->" + result.after
@@ -853,7 +875,15 @@ Item {
     // failed Trash/unlink must leave the card (and its cleanup) intact.
     // One delete at a time: the report names the path this process was started with,
     // and a second X press would otherwise make the first report name the second file.
-    if (deleteProc.running) return
+    // A delete already running is not a reason to drop this one: a second X press,
+    // or a temporary shot released meanwhile, waits its turn.
+    if (deleteProc.running) {
+      if (String(path) !== root.deletingPath
+          && !root.deleteQueue.some(function (item) { return item.path === String(path) })) {
+        root.deleteQueue = root.deleteQueue.concat([{ path: String(path), permanently: permanently === true }])
+      }
+      return
+    }
     root.deletingPath = String(path)
     // Trash unless the setting says otherwise: a shot deleted by mistake should
     // still be recoverable by default.
@@ -882,6 +912,11 @@ Item {
     }
     root.refreshShots()
     root.notify(Model.deleteMessage(result, Model.basename(target), root.words))
+    if (root.deleteQueue.length > 0) {
+      var next = root.deleteQueue[0]
+      root.deleteQueue = root.deleteQueue.slice(1)
+      root.removeFile(next.path, next.permanently)
+    }
   }
 
   function annotateFile(path) {
@@ -1215,6 +1250,28 @@ Item {
       root.trace("crop-watchdog")
       root.notify(strings.t("toast.cropTimedOut", "The crop did not finish"))
       root.cancelSelection()
+      // cancelSelection made its output stale; stopping it also lets the helper
+      // remove the file it had claimed, so no shot appears that nobody was shown.
+      if (cropProc.running) cropProc.running = false
+    }
+  }
+
+  // The freeze and the one-shot captures have deadlines inside the helper, but the
+  // helper itself could still be stuck (a wedged bash, an exhausted process table).
+  // This is the overlay's own way out, so `busy` can never stay set with nothing on
+  // screen — the state in which every later hotkey press would silently do nothing.
+  Timer {
+    id: captureWatchdog
+    interval: 12000
+    onTriggered: {
+      root.trace("capture-watchdog")
+      // Whatever either process still prints belongs to a session that is over.
+      root.captureToken += 1
+      root.captureProcToken += 1
+      if (freezeProc.running) freezeProc.running = false
+      if (captureProc.running) captureProc.running = false
+      if (root.selectorActive) root.hideSelector()
+      root.abortCapture("helper-failed")
     }
   }
 
@@ -1246,11 +1303,18 @@ Item {
 
   Process {
     id: captureProc
+    // Its own token, not captureToken: closing the menu a one-shot capture was
+    // started from must not throw away the shot it is taking. Only the watchdog
+    // makes its output stale.
+    property int token: 0
     // Reading the collector in onExited races the stream shutdown and yields an
     // empty string; the data is only guaranteed at onStreamFinished.
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.finishCapture(String(text || ""))
+      onStreamFinished: {
+        if (captureProc.token !== root.captureProcToken) return
+        root.finishCapture(String(text || ""))
+      }
     }
   }
 
@@ -1265,6 +1329,7 @@ Item {
 
   function handleFreeze(stdout) {
       if (freezeProc.token !== root.captureToken) return
+      captureWatchdog.stop()
       root.trace("handleFreeze")
       var result = Model.parseCaptureResult(stdout)
       if (!result.ok || !result.path) {
@@ -1360,8 +1425,17 @@ Item {
     id: clipboardWatchdog
     // Backstop behind bin/snapmenu-capture.sh's own transfer deadline so a
     // stalled clipboard import can never leave root.busy wedged.
-    interval: 8000
+    // The helper's worst case is 9s (2s to list the types, 5s for the transfer, and
+    // a second's grace after each), so this only fires when the helper itself hangs.
+    interval: 12000
     onTriggered: {
+      // An import the user has since moved on from (another open bumped the token)
+      // is not this session's business: tearing down now would close whatever they
+      // are doing instead, a live selection included.
+      if (clipboardProc.token !== root.externalToken) {
+        if (clipboardProc.running) clipboardProc.running = false
+        return
+      }
       root.trace("clipboard-watchdog")
       root.externalToken += 1
       var fromOverlay = clipboardProc.fromOverlay
@@ -1424,7 +1498,10 @@ Item {
 
   Process {
     id: listProc
-    command: ["/usr/bin/python3", root.pluginDir + "/bin/snapmenu-list.py", root.shotDir]
+    // Only the newest 24 come back however big the folder is, and a folder on a
+    // stalled network mount cannot hold the listing up for longer than 5s.
+    command: ["/usr/bin/timeout", "--kill-after=1", "5", "/usr/bin/python3", "-I",
+      root.pluginDir + "/bin/snapmenu-list.py", root.shotDir, "24"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -1461,11 +1538,24 @@ Item {
       "--optimize", optimizeProc.target, "--level", String(optimizeProc.level)]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.handleOptimize(String(text || ""))
+      onStreamFinished: root.handleOptimize(String(text || ""), optimizeProc.target)
     }
     // A process that never starts produces no stream to finish, and the queue must not
-    // wedge behind it.
+    // wedge behind it. The exit can also arrive before the stream does, so it does not
+    // advance the queue itself: that would start the next pass, and the late stream
+    // would then be taken for the next pass's and skip it. It only arms a fallback.
     onExited: if (root.optimizingPath !== "" && root.optimizingPath === optimizeProc.target) {
+      optimizeExitFallback.target = optimizeProc.target
+      optimizeExitFallback.restart()
+    }
+  }
+
+  Timer {
+    id: optimizeExitFallback
+    property string target: ""
+    interval: 1000
+    onTriggered: if (root.optimizingPath !== "" && root.optimizingPath === target) {
+      root.trace("optimize:no-stream")
       root.optimizingPath = ""
       root.pumpOptimize()
     }
@@ -1769,8 +1859,8 @@ Item {
             anchors.margins: Style.space(2)
             radius: width / 2
             color: grip.pressed || grip.containsMouse
-              ? Util.alpha(Color.foreground, 0.4)
-              : Util.alpha(Color.foreground, 0.14)
+              ? Util.alpha(Commons.Color.foreground, 0.4)
+              : Util.alpha(Commons.Color.foreground, 0.14)
           }
 
           MouseArea {
@@ -2189,6 +2279,7 @@ Item {
   // IPC methods so keybindings can go straight to a capture without opening
   // the menu: omarchy-shell shell call io.github.analytically.snapmenu captureArea ''
   function captureArea(): string {
+    if (root.busy) return "busy"
     root.runCapture("region")
     return "ok"
   }
@@ -2232,6 +2323,7 @@ Item {
       delay: root.armedDelay,
       countdown: root.countdown,
       showResult: root.settings.showResult,
+      deleteMode: root.settings.deleteMode,
       optimizing: root.optimizingPath !== "",
       optimizeQueued: root.optimizeQueue.length,
       optimizeLevel: root.settings.optimizeShots,
@@ -2280,16 +2372,19 @@ Item {
   }
 
   function captureScreen(): string {
+    if (root.busy) return "busy"
     root.runCapture("fullscreen")
     return "ok"
   }
 
   function captureSmart(): string {
+    if (root.busy) return "busy"
     root.runCapture("smart")
     return "ok"
   }
 
   function capturePrevious(): string {
+    if (root.busy) return "busy"
     root.runCapture("previous")
     return "ok"
   }

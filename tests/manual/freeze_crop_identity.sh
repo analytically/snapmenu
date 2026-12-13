@@ -15,6 +15,8 @@ set -uo pipefail
 
 PLUGIN_ID="io.github.analytically.snapmenu"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/snapmenu"
+# Frozen frames live in the runtime dir (tmpfs), not under the state dir.
+FREEZE_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}/snapmenu/freeze"
 TOLERANCE_PCT="${SNAPMENU_IDENTITY_TOLERANCE:-1}"
 
 die() {
@@ -36,7 +38,7 @@ state() { omarchy-shell shell call "$PLUGIN_ID" debugState ''; }
 # this run: a stale last-shot from an earlier capture would end the wait below
 # before the picker had even cropped.
 cleanup
-rm -f "$STATE_DIR"/freeze/freeze-*.png 2>/dev/null
+rm -f "$FREEZE_DIR"/freeze-* 2>/dev/null
 # A shot from an earlier run would be compared against this run's frame.
 rm -f "$STATE_DIR"/last-shot 2>/dev/null
 rm -f "$STATE_DIR"/last-shot 2>/dev/null
@@ -50,9 +52,9 @@ for _ in $(seq 1 20); do
 done
 [[ $(state | jq -r '.selectorActive') == "true" ]] || die "the picker did not come up"
 
-FRAME=$(ls -t "$STATE_DIR"/freeze/freeze-*.png 2>/dev/null | head -1 || true)
+FRAME=$(ls -t "$FREEZE_DIR"/freeze-* 2>/dev/null | head -1 || true)
 [[ -n $FRAME && -f $FRAME ]] || die "the picker did not freeze a frame"
-KEPT=$(mktemp --suffix=.png)
+KEPT=$(mktemp --suffix=.ppm)
 cp "$FRAME" "$KEPT"
 printf 'frozen frame: %s\n' "$FRAME"
 

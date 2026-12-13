@@ -3,7 +3,7 @@
 ![Snapmenu's capture menu and action card with a made-up example shot](docs/menu-and-card.png)
 
 **Pick a region, window or screen; get a saved shot and a small action card.** Snapmenu
-is an [Omarchy](https://omarchy.org) 4.5 screenshot plugin. Open it from the camera
+is an [Omarchy](https://omarchy.org) 4.6 screenshot plugin (4.5 works too). Open it from the camera
 icon in your desktop panel, choose a capture, then copy, annotate, share or delete the
 result. The screen freezes while you aim, and the menu stays out of the image.
 
@@ -18,8 +18,8 @@ regional format settings across all 50 supported locales, including right-to-lef
 
 ### Requirements
 
-Omarchy 4.5 with Hyprland, Quickshell, `grim`, `jq`, Python 3 and `wl-clipboard`.
-Omasnap (included with Omarchy 4.5) opens the annotation editor. A cropper such as `vips`,
+Omarchy 4.6 (or 4.5) with Hyprland, Quickshell, `grim`, `jq`, Python 3 and `wl-clipboard`.
+Omasnap (included with Omarchy) opens the annotation editor. A cropper such as `vips`,
 ImageMagick or `ffmpeg` makes exact frozen-frame crops faster; without one, Snapmenu
 falls back to `grim`. `wtype` is needed only for the interactive tests. The optional
 native clipboard helper requires Rust.
@@ -163,7 +163,8 @@ documents the other IPC entry points, capture helper and test suites.
 
 ```bash
 omarchy plugin remove io.github.analytically.snapmenu
-# Optional: discard freeze frames, clipboard snapshots and temporary shots:
+# Optional: discard clipboard snapshots and temporary shots (frozen frames live in
+# the runtime directory, which is cleared at logout):
 rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/snapmenu"
 ```
 
